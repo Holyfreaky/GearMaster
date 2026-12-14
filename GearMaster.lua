@@ -1,6 +1,6 @@
 addon.name    = 'GearMaster';
 addon.author  = 'Holyfreaky';
-addon.version = '1.0.0';
+addon.version = '1.0.5';
 addon.desc    = 'In-game equipment set builder for Ashita v4.';
 addon.link    = 'https://www.ashitaxi.com/';
 
@@ -391,10 +391,49 @@ local function update_menu_cursor(visible)
     end);
 end
 
--- Per-character files are flat in data/ so no directory creation is required.
--- Never fall back to shared files: this prevents dualbox cross-contamination.
+-- v1.0.2: isolate each character profile in data/<character>/.
+-- Keep the previous flat files intact during migration. Do not mix profiles.
 local gm_character = nil;
+-- A party name can remain cached on the character selection screen.
+-- Require a valid player server ID before accepting a character as logged in.
+local function gm_has_live_character()
+    -- Party data may remain cached after logout.  Require an actual in-world
+    -- entity for party member 0, not merely a remembered server ID.
+    local ok, live = pcall(function()
+        local memory = AshitaCore:GetMemoryManager();
+        local party = memory:GetParty();
+        local entity = memory:GetEntity();
+        if not party or not entity then return false; end
+
+        local server_id = party:GetMemberServerId(0);
+        local target_index = party:GetMemberTargetIndex(0);
+        local party_name = party:GetMemberName(0);
+        if type(server_id) ~= 'number' or server_id <= 0
+            or type(target_index) ~= 'number' or target_index <= 0
+            or type(party_name) ~= 'string' or party_name == '' then
+            return false;
+        end
+
+        local entity_name = entity:GetName(target_index);
+        if type(entity_name) ~= 'string' or entity_name == ''
+            or entity_name:lower() ~= party_name:lower() then
+            return false;
+        end
+        -- Some Ashita builds expose entity server IDs.  If available, they
+        -- must agree with the party record; otherwise fail closed on mismatch.
+        local id_ok, entity_id = pcall(function()
+            return entity:GetServerId(target_index);
+        end);
+        if id_ok and type(entity_id) == 'number' and entity_id > 0
+            and entity_id ~= server_id then
+            return false;
+        end
+        return true;
+    end);
+    return ok and live == true;
+end
 local function gm_detect_character()
+    if not gm_has_live_character() then return nil; end
     local name = nil;
     pcall(function()
         local party = AshitaCore:GetMemoryManager():GetParty();
@@ -412,13 +451,74 @@ local function gm_detect_character()
     if not name:match('^[%a][%a%d_%-]*$') then return nil; end
     return name:lower();
 end
-local function data_path()
+local function gm_data_root()
+    return addon.path .. 'data\\';
+end
+local function gm_profile_dir()
     if not gm_character then return nil; end
-    return addon.path .. 'data\\' .. gm_character .. '_sets.json';
+    return gm_data_root() .. gm_character .. '\\';
+end
+local function data_path()
+    local dir = gm_profile_dir();
+    return dir and (dir .. 'sets.json') or nil;
 end
 local function overlay_settings_path()
-    if not gm_character then return nil; end
-    return addon.path .. 'data\\' .. gm_character .. '_overlay.json';
+    local dir = gm_profile_dir();
+    return dir and (dir .. 'overlay.json') or nil;
+end
+local function gm_make_directory(path)
+    local ok, exists = pcall(function() return ashita.fs.exists(path); end);
+    if ok and exists then return true; end
+    -- Ashita builds vary; try its filesystem API, then Windows CRT via FFI.
+    pcall(function() if ashita.fs.create_directory then ashita.fs.create_directory(path); end end);
+    pcall(function()
+        local ffi = require('ffi');
+        ffi.cdef('int _mkdir(const char *dirname);');
+        ffi.C._mkdir(path);
+    end);
+    local verified, result = pcall(function() return ashita.fs.exists(path); end);
+    return verified and result == true;
+end
+local function gm_prepare_profile()
+    if not gm_character then return false; end
+    if not gm_make_directory(gm_data_root()) or not gm_make_directory(gm_profile_dir()) then
+        state.status = 'Cannot create character data directory; saving disabled.';
+        return false;
+    end
+    -- Copy old flat-profile data into the new location without deleting originals.
+    -- Never overwrite existing files; copy all backup generations as well.
+    local migrations = {
+        { gm_data_root() .. gm_character .. '_sets.json', data_path() },
+        { gm_data_root() .. gm_character .. '_overlay.json', overlay_settings_path() },
+    };
+    for _, pair in ipairs(migrations) do
+        local suffixes = { '' };
+        if pair[2] == data_path() then
+            suffixes = { '', '.bak', '.bak2', '.bak3', '.bak4', '.bak5', '.pre-restore' };
+        end
+        for _, suffix in ipairs(suffixes) do
+            local old, new = pair[1] .. suffix, pair[2] .. suffix;
+            local input = io.open(old, 'rb');
+            if input then
+                local content = input:read('*a'); input:close();
+                local existing = io.open(new, 'rb');
+                if existing then existing:close(); else
+                    local out = io.open(new, 'wb');
+                    if not out then state.status = 'Migration failed: cannot write character profile.'; return false; end
+                    local wrote, closed = out:write(content), nil;
+                    closed = out:close();
+                    local check = io.open(new, 'rb');
+                    local confirmed = check and check:read('*a');
+                    if check then check:close(); end
+                    if not wrote or not closed or confirmed ~= content then
+                        state.status = 'Migration verification failed; original files retained.';
+                        return false;
+                    end
+                end
+            end
+        end
+    end
+    return true;
 end
 local function clamp_number(value, minimum, maximum, fallback)
     if type(value) ~= 'number' or value ~= value then return fallback; end
@@ -460,6 +560,7 @@ local function save_overlay_settings()
     end
     local path = overlay_settings_path();
     if not path then state.status = 'Character not identified; overlay save blocked.'; return false; end
+    if not gm_prepare_profile() then return false; end
     local tmp = path .. '.tmp';
     local f = io.open(tmp, 'wb');
     if not f then state.status = 'Could not open overlay settings file.'; return false; end
@@ -467,9 +568,26 @@ local function save_overlay_settings()
     local closed = f:close();
     if not written or not closed then state.status = 'Could not write overlay settings.'; return false; end
     local old = io.open(path, 'rb');
-    if old then old:close(); os.remove(path); end
+    local previous = nil;
+    if old then previous = old:read('*a'); old:close(); end
+    local verify = io.open(tmp, 'rb');
+    local staged = verify and verify:read('*a');
+    if verify then verify:close(); end
+    if staged ~= payload then
+        state.status = 'Overlay settings verification failed; edits remain visible but unsaved.'; return false;
+    end
+    if previous ~= nil and not os.remove(path) then
+        state.status = 'Could not replace overlay settings; original retained.'; return false;
+    end
     if not os.rename(tmp, path) then
-        state.status = 'Could not replace overlay settings.'; return false;
+        local recovered = false;
+        if previous ~= nil then
+            local restore = io.open(path, 'wb');
+            if restore then local wrote = restore:write(previous); local closed = restore:close(); recovered = wrote ~= nil and closed ~= nil; end
+        end
+        state.status = recovered and 'Overlay save failed; previous settings restored.'
+            or 'CRITICAL: overlay save failed; check overlay.json and overlay.json.tmp.';
+        return false;
     end
     state.status = 'Overlay options saved.';
     return true;
@@ -625,8 +743,21 @@ local function rotate_backups(path)
     return copy_verified(path, path .. '.bak');
 end
 
+-- Rotate from the verified pre-save snapshot, not the newly saved file.
+local function rotate_backups_from_pending(path, pending)
+    local raw = read_file(pending);
+    if not raw or not validate_data(raw) then return false; end
+    for i = 5, 2, -1 do
+        local from = path .. (i == 2 and '.bak' or ('.bak' .. tostring(i - 1)));
+        local to = path .. '.bak' .. tostring(i);
+        if read_file(from) and not copy_verified(from, to) then return false; end
+    end
+    return copy_verified(pending, path .. '.bak');
+end
+
 local function load_sets()
     if not gm_character then return; end
+    if not gm_prepare_profile() then state.saveBlocked = true; return; end
     local raw = read_file(data_path());
     if raw == nil then
         state.dataLoaded = true;
@@ -635,6 +766,9 @@ local function load_sets()
     local decoded, err = validate_data(raw);
     if not decoded then
         state.saveBlocked = true;
+        -- The profile is identified even though its sets are unreadable.
+        -- Permit the backup manager to offer recovery, never normal saves.
+        state.dataLoaded = true;
         state.status = 'ERROR: sets.json invalid (' .. tostring(err) .. '). Restore backup.';
         return;
     end
@@ -646,49 +780,80 @@ local function load_sets()
 end
 
 local function save_sets()
+    if not gm_has_live_character() or gm_detect_character() ~= gm_character then
+        state.status = 'Saving blocked: waiting for character login.';
+        return false;
+    end
     if not gm_character or state.saveBlocked or not state.dataLoaded then
         state.status = 'Saving blocked: restore a valid backup first.';
         return false;
     end
     local path = data_path();
     if not path then state.status = 'Character not identified; saving blocked.'; return false; end
+    if not gm_prepare_profile() then return false; end
     local ok, payload = pcall(json.encode, { sets = state.sets, actions = state.actions, defaults = state.defaults, buffRules = state.buffRules });
     if not ok or not validate_data(payload) then
         state.status = 'Saving blocked: generated JSON is invalid.';
         return false;
     end
     local previous = read_file(path);
-    if previous ~= nil then
-        if not validate_data(previous) then
-            state.saveBlocked = true;
-            state.status = 'Saving blocked: on-disk sets.json changed or is corrupt.';
-            return false;
-        end
-        if not rotate_backups(path) then
-            state.status = 'Backup failed; save cancelled.';
-            return false;
-        end
+    if previous ~= nil and not validate_data(previous) then
+        state.saveBlocked = true;
+        state.status = 'Saving blocked: on-disk sets.json changed or is corrupt.';
+        return false;
     end
+    -- Stage and verify new data BEFORE touching backup history.
     local temp = path .. '.tmp';
     if not write_file(temp, payload) or read_file(temp) ~= payload then
         state.status = 'Temporary file verification failed; save cancelled.';
         return false;
     end
-    -- Windows cannot rename over an existing file. Preserve .bak before removal.
+    -- Preserve the previous version independently until rotation completes.
+    local pending = path .. '.bak.pending';
+    if previous ~= nil and read_file(pending) ~= nil then
+        state.status = 'Unresolved sets.json.bak.pending exists; recover or archive it before saving.';
+        return false;
+    end
+    if previous ~= nil and (not write_file(pending, previous) or read_file(pending) ~= previous) then
+        state.status = 'Could not stage previous version; save cancelled.';
+        return false;
+    end
+    -- Windows cannot rename over an existing file.
     if previous ~= nil and not os.remove(path) then
         state.status = 'Could not replace sets.json; original preserved.';
         return false;
     end
     if not os.rename(temp, path) then
-        if previous ~= nil then write_file(path, previous); end
-        state.status = 'Save failed; attempted to restore original sets.json.';
+        local recovered = previous == nil or (write_file(path, previous) and read_file(path) == previous);
+        state.status = recovered and 'Save failed; original sets.json recovered. Changes remain unsaved.'
+            or 'CRITICAL: save failed and original recovery failed; check sets.json.bak and sets.json.tmp.';
         return false;
+    end
+    if previous ~= nil then
+        -- Rotation only begins after the new sets.json is safely in place.
+        -- Keep .bak.pending if rotation fails, for manual recovery.
+        if not rotate_backups_from_pending(path, pending) then
+            state.status = 'Sets saved, but backup rotation failed; keep sets.json.bak.pending.';
+            return false;
+        end
+        os.remove(pending);
     end
     state.status = 'Saved ' .. count_sets(state.sets) .. ' sets. Previous versions: .bak to .bak5.';
     return true;
 end
 
+-- For UI actions that intentionally keep unsaved edits visible for retry.
+local function gm_save_or_warn()
+    if save_sets() then return true; end
+    state.status = 'NOT SAVED: ' .. tostring(state.status) .. ' (edits remain in memory; retry Save sets).';
+    return false;
+end
+
 local function restore_backup(suffix)
+    if not gm_has_live_character() or gm_detect_character() ~= gm_character then
+        state.status = 'Restore blocked: waiting for character login.';
+        return false;
+    end
     local path = data_path();
     if not path then return false; end
     local raw = read_file(path .. suffix);
@@ -715,11 +880,15 @@ local function restore_backup(suffix)
         return false;
     end
     if not os.rename(temp, path) then
-        if original ~= nil then write_file(path, original); end
-        state.status = 'Restore failed; attempted to recover current file.';
+        local recovered = original == nil or (write_file(path, original) and read_file(path) == original);
+        state.status = recovered and 'Restore failed; original sets.json recovered.'
+            or 'CRITICAL: restore failed; check sets.json.pre-restore and sets.json.restore.tmp.';
         return false;
     end
-    state.sets, state.actions, state.defaults = decoded.sets, decoded.actions, decoded.defaults;
+    state.sets, state.actions, state.defaults, state.buffRules = decoded.sets, decoded.actions, decoded.defaults, decoded.buffRules or {};
+    state.libraryDraft, state.libraryDraftName, state.libraryEditSlot = nil, nil, nil;
+    state.libraryPendingExit, state.libraryPendingSwitch, state.libraryShowUnsaved = nil, nil, false;
+    state.pendingDelete, state.selectedItem, state.lastDefault = nil, nil, nil;
     state.saveBlocked = false;
     state.dataLoaded = true;
     state.selectedSet = 'TP';
@@ -732,12 +901,18 @@ end
 
 local function draw_backup_manager()
     imgui.Text('BACKUPS & RECOVERY');
-    imgui.TextWrapped('Every successful save keeps up to five previous versions. Restore replaces sets, action rules and job defaults.');
+    imgui.TextWrapped('Every successful save keeps up to five previous versions. Restore replaces sets, action rules, buff rules and job defaults.');
     imgui.Text('Current sets: ' .. count_sets(state.sets));
     if state.saveBlocked then
         imgui.TextWrapped('WARNING: saving is blocked because the data file could not be loaded safely.');
     end
     local path = data_path();
+    -- Never expose restore/create controls for a cached profile during logout.
+    if not gm_has_live_character() or not gm_character or gm_detect_character() ~= gm_character
+        or not path or not state.dataLoaded then
+        imgui.TextWrapped('Waiting for character login. Backup creation and restoration are disabled.');
+        return;
+    end
     for i = 1, 5 do
         local suffix = (i == 1) and '.bak' or ('.bak' .. tostring(i));
         local raw = read_file(path .. suffix);
@@ -759,6 +934,20 @@ local function draw_backup_manager()
             imgui.Text(suffix .. ' - invalid (cannot restore)');
         end
     end
+    -- If a save completed but rotation failed, the prior valid version
+    -- remains available here rather than silently disappearing.
+    local pendingRaw = read_file(path .. '.bak.pending');
+    if pendingRaw and validate_data(pendingRaw) then
+        imgui.Text('.bak.pending - previous version (recovery)');
+        imgui.SameLine();
+        if state.pendingRestore == '.bak.pending' then
+            if imgui.Button('Confirm restore##pending') then
+                restore_backup('.bak.pending'); state.pendingRestore = nil;
+            end
+            imgui.SameLine();
+            if imgui.Button('Cancel##pending') then state.pendingRestore = nil; end
+        elseif imgui.Button('Restore##pending') then state.pendingRestore = '.bak.pending'; end
+    end
     if read_file(path .. '.pre-restore') then
         local decoded = validate_data(read_file(path .. '.pre-restore'));
         if decoded then
@@ -773,7 +962,12 @@ local function draw_backup_manager()
             elseif imgui.Button('Restore##pre') then state.pendingRestore = '.pre-restore'; end
         end
     end
-    if imgui.Button('Create backup now') then
+    if not state.saveBlocked and imgui.Button('Create backup now') then
+        -- Re-check at click time as logout can occur between UI frames.
+        if not gm_has_live_character() or gm_detect_character() ~= gm_character then
+            state.status = 'Backup blocked: waiting for character login.';
+            return;
+        end
         local raw = read_file(path);
         if raw and validate_data(raw) and rotate_backups(path) then
             state.status = 'Manual backup created.';
@@ -781,7 +975,7 @@ local function draw_backup_manager()
             state.status = 'Backup not created: no valid saved file found.';
         end
     end
-    imgui.TextWrapped('Emergency copy before restoring: data\\sets.json.pre-restore. Keep a separate external backup too.');
+    imgui.TextWrapped('Emergency copy: data\\<character>\\sets.json.pre-restore. Keep an external backup too.');
 end
 
 local function item_name(id)
@@ -1733,6 +1927,12 @@ local function gm_augment_hover(item)
 end
 
 local function scan_inventory()
+    if not gm_character or not state.dataLoaded then
+        state.items = {};
+        state.selectedItem = nil;
+        state.status = 'Waiting for character login before inventory scan.';
+        return;
+    end
     local found = {};
     for _, container in ipairs(containers) do
         local max = inventory:GetContainerCountMax(container.id);
@@ -1873,7 +2073,10 @@ local function import_equipped_as_new_set()
     state.sets[name] = imported;
     state.selectedSet = name;
     state.newSetName[1] = '';
-    save_sets();
+    if not save_sets() then
+        state.status = 'Import not saved; imported set remains in memory. ' .. state.status;
+        return;
+    end
     state.status = ('Imported %d equipped slots into new set "%s".'):format(count, name);
 end
 
@@ -1895,17 +2098,30 @@ local function add_action_rule()
         return;
     end
 
+    local phase = state.actionType == 'Spell' and state.spellPhase or nil;
+    local scope = state.actionType == 'Spell' and (state.spellRuleScope == 'Spell group' and 'group' or 'spell') or (state.actionRuleScope == 'All actions of this type' and 'all' or nil);
+    local job = state.selectedJob or 'Any';
+    local oldActions = {};
+    for i, rule in ipairs(state.actions) do oldActions[i] = rule; end
+    -- Replace matching rules rather than appending duplicates; preserve other jobs/phases.
+    for i = #state.actions, 1, -1 do
+        local r = state.actions[i];
+        if r.actionType == state.actionType and type(r.name) == 'string'
+            and r.name:lower() == name:lower() and (r.job or 'Any') == job
+            and (r.phase or '') == (phase or '') and (r.scope or '') == (scope or '') then
+            table.remove(state.actions, i);
+        end
+    end
     state.actions[#state.actions + 1] = {
-        name = name,
-        actionType = state.actionType,
-        phase = state.actionType == 'Spell' and state.spellPhase or nil,
-        scope = state.actionType == 'Spell' and (state.spellRuleScope == 'Spell group' and 'group' or 'spell') or (state.actionRuleScope == 'All actions of this type' and 'all' or nil),
-        set = state.actionSet,
-        job = state.selectedJob or 'Any',
-        enabled = true,
+        name = name, actionType = state.actionType, phase = phase,
+        scope = scope, set = state.actionSet, job = job, enabled = true,
     };
+    if not save_sets() then
+        state.actions = oldActions;
+        state.status = 'Action rule not saved; selections remain available. ' .. state.status;
+        return;
+    end
     state.actionName[1] = '';
-    save_sets();
     state.status = ('Action "%s" is linked to set "%s".'):format(name, state.actionSet);
 end
 
@@ -1923,6 +2139,8 @@ local function save_spell_pair()
         state.status = 'One of the selected sets no longer exists.'; return;
     end
     local job = state.selectedJob or 'Any';
+    local oldActions = {};
+    for i, rule in ipairs(state.actions) do oldActions[i] = rule; end
     -- Keep all unrelated rules, including other jobs and spell phases.
     for i = #state.actions, 1, -1 do
         local r = state.actions[i];
@@ -1941,14 +2159,17 @@ local function save_spell_pair()
             };
         end
     end
-    save_sets();
+    if not save_sets() then state.actions = oldActions; return; end
     state.status = ('Saved spell "%s": Precast=%s, Midcast=%s.'):format(name,
         precast ~= '' and precast or 'None', midcast ~= '' and midcast or 'None');
 end
 
 local function remove_action_rule(index)
-    table.remove(state.actions, index);
-    save_sets();
+    local removed = table.remove(state.actions, index);
+    if not save_sets() then
+        if removed then table.insert(state.actions, index, removed); end
+        return;
+    end
     state.status = 'Action rule removed.';
 end
 
@@ -1961,6 +2182,55 @@ local function current_job()
     return jobs[id + 1]; -- jobs[1] is Any; FFXI jobs start at 1.
 end
 
+-- Resolve saved equipment by item ID and recorded raw Extra bytes, independent
+-- of its old wardrobe/slot. Missing Extra in legacy sets is NOT proof that an
+-- item has no augments: only equip such a legacy entry when the ID is unique.
+-- Raw Extra matching is deliberately strict; custom server formats are stored
+-- verbatim and cannot safely be decoded or normalized without server evidence.
+local function gm_find_saved_item(saved, claimed)
+    local wanted_id = tonumber(saved.id);
+    if not wanted_id then return nil, nil; end
+    local wanted_hex = type(saved.extraHex) == 'string'
+        and saved.extraHex:gsub('%s+', ''):upper() or nil;
+    if wanted_hex == '' then wanted_hex = nil; end
+
+    local matches = {};
+    local function consider(bag, idx)
+        local key = bag * 256 + idx;
+        if claimed[key] then return; end
+        local ok, item = pcall(function() return inventory:GetContainerItem(bag, idx); end);
+        if not ok or not item or item.Id ~= wanted_id or (item.Count or 0) <= 0 then return; end
+        if wanted_hex then
+            local actual = gm_extra_hex(item);
+            if not actual or actual:gsub('%s+', ''):upper() ~= wanted_hex then return; end
+        end
+        matches[#matches + 1] = { bag, idx };
+    end
+    -- Always scan live inventory, including Wardrobe 8; never trust a stale
+    -- catalog snapshot or the container/slot persisted in sets.json.
+    for _, container in ipairs(containers) do
+        local ok, maximum = pcall(function() return inventory:GetContainerCountMax(container.id); end);
+        if ok and type(maximum) == 'number' then
+            for position = 0, maximum do
+                consider(container.id, position);
+            end
+        end
+    end
+    if #matches == 1 then return matches[1][1], matches[1][2]; end
+    -- Multiple copies of the same ID with no recorded augment identity are
+    -- ambiguous. Multiple exact raw matches are equivalent for this set.
+    if #matches > 1 and wanted_hex then
+        local old_bag, old_idx = tonumber(saved.containerId), tonumber(saved.index);
+        for _, match in ipairs(matches) do
+            if match[1] == old_bag and match[2] == old_idx then
+                return match[1], match[2];
+            end
+        end
+        return matches[1][1], matches[1][2];
+    end
+    return nil, nil;
+end
+
 local function equip_named_set(name)
     local set = state.sets[name];
     if not set then state.status = 'Missing set: ' .. tostring(name); return false; end
@@ -1971,15 +2241,15 @@ local function equip_named_set(name)
         return false;
     end
     local changed, missing = 0, 0;
+    local claimed = {};
     for slot = 0, 15 do
         local entry = set[equipped_slot_map[slot]];
         if type(entry) == 'table' and type(entry.id) == 'number' then
-            -- Verify the exact saved inventory slot still contains the saved item.
-            local bag, idx = tonumber(entry.containerId), tonumber(entry.index);
-            local item = bag and idx and inventory:GetContainerItem(bag, idx);
-            if item and item.Id == entry.id and (item.Count or 0) > 0 then
-                local equipped = inventory:GetEquippedItem(slot);
+            local bag, idx = gm_find_saved_item(entry, claimed);
+            if bag and idx then
                 local desiredIndex = bag * 256 + idx;
+                claimed[desiredIndex] = true;
+                local equipped = inventory:GetEquippedItem(slot);
                 if not equipped or equipped.Index ~= desiredIndex then
                     local packet = { 0, 0, 0, 0, idx, slot, bag, 0 };
                     AshitaCore:GetPacketManager():AddOutgoingPacket(0x50, packet);
@@ -1990,7 +2260,7 @@ local function equip_named_set(name)
             end
         end
     end
-    state.status = ('Equipped %s: %d changed, %d missing/moved.'):format(name, changed, missing);
+    state.status = ('Equipped %s: %d changed, %d missing/ambiguous.'):format(name, changed, missing);
     return true;
 end
 
@@ -2035,22 +2305,54 @@ local function tp_options(job)
     return options;
 end
 
--- Read live buff IDs from Ashita player memory. If unavailable, do not equip
--- buff rules and leave existing default behavior unchanged.
+-- Read live buff IDs from Ashita v4 player memory.
+-- Depending on the Ashita build, GetBuffs can return a Lua table,
+-- an indexable userdata/cdata array, or no usable result. GetBuff(slot)
+-- is used as a fallback. Never interpret an unavailable API as no buffs.
 local function live_buffs()
-    local ok, buffs = pcall(function() return AshitaCore:GetMemoryManager():GetPlayer():GetBuffs(); end);
-    if not ok or type(buffs) ~= 'table' then return nil; end
-    local found = {};
-    for _, value in pairs(buffs) do
-        local id = tonumber(value);
-        if id and id > 0 and id < 65535 then found[id] = true; end
+    local okPlayer, player = pcall(function()
+        return AshitaCore:GetMemoryManager():GetPlayer();
+    end);
+    if not okPlayer or player == nil then
+        return nil, 'Player memory unavailable';
     end
-    return found;
+
+    local found = {};
+    local function add(value)
+        local ok, id = pcall(tonumber, value);
+        if ok and id and id > 0 and id < 65535 then
+            found[id] = true;
+        end
+    end
+
+    local okList, buffs = pcall(function() return player:GetBuffs(); end);
+    if okList and buffs ~= nil then
+        if type(buffs) == 'table' then
+            for _, value in pairs(buffs) do add(value); end
+            return found, 'GetBuffs table';
+        end
+        -- Ashita may expose a C array / userdata rather than a Lua table.
+        local readable = false;
+        for slot = 0, 31 do
+            local ok, value = pcall(function() return buffs[slot]; end);
+            if ok and value ~= nil then readable = true; add(value); end
+        end
+        if readable then return found, 'GetBuffs array'; end
+    end
+
+    -- Some Ashita v4 versions expose only the per-slot accessor.
+    local readable = false;
+    for slot = 0, 31 do
+        local ok, value = pcall(function() return player:GetBuff(slot); end);
+        if ok and value ~= nil then readable = true; add(value); end
+    end
+    if readable then return found, 'GetBuff slots'; end
+    return nil, 'Buff API unavailable (GetBuffs / GetBuff)';
 end
 
 local function active_buff_rule(job)
-    local buffs = live_buffs();
-    if not buffs then state.buffDiagnostic = 'Buff API unavailable'; return nil; end
+    local buffs, source = live_buffs();
+    if not buffs then state.buffDiagnostic = source or 'Buff API unavailable'; return nil; end
     local best, score = nil, -1;
     for _, rule in ipairs(state.buffRules or {}) do
         if rule.enabled ~= false and buffs[tonumber(rule.buffId)]
@@ -2060,7 +2362,7 @@ local function active_buff_rule(job)
             if value > score then best, score = rule, value; end
         end
     end
-    state.buffDiagnostic = best and ('Active buff ID ' .. tostring(best.buffId)) or 'No matching buff rule';
+    state.buffDiagnostic = best and ('Active buff ID ' .. tostring(best.buffId) .. ' [' .. source .. ']') or ('No matching buff rule [' .. source .. ']');
     return best;
 end
 
@@ -2288,12 +2590,12 @@ local function draw_default_settings(simpleOnly)
         local selected = cfg[mode] or '(none)';
         if imgui.BeginCombo((mode == 'Engaged' and 'TP / Engaged' or 'Idle') .. '##default_' .. mode, selected) then
             if imgui.Selectable('(none)', selected == '(none)') then
-                cfg[mode] = nil; save_sets(); state.lastDefault = nil;
+                cfg[mode] = nil; gm_save_or_warn(); state.lastDefault = nil;
             end
             for name, set in pairs(state.sets) do
                 if (set._job or 'Any') == job or (set._job or 'Any') == 'Any' then
                     if imgui.Selectable(name, name == selected) then
-                        cfg[mode] = name; save_sets(); state.lastDefault = nil;
+                        cfg[mode] = name; gm_save_or_warn(); state.lastDefault = nil;
                     end
                 end
             end
@@ -2315,7 +2617,7 @@ local function draw_default_settings(simpleOnly)
                 if cfg.TPVariants[k] == name then table.remove(cfg.TPVariants, k); end
             end
             if cfg.Engaged == name then cfg.Engaged = cfg.TPVariants[1]; end
-            save_sets(); state.lastDefault = nil;
+            gm_save_or_warn(); state.lastDefault = nil;
         end
     end
     if imgui.BeginCombo('Add TP variant', state.tpCandidate ~= '' and state.tpCandidate or '(select set)') then
@@ -2331,7 +2633,7 @@ local function draw_default_settings(simpleOnly)
         for _, name in ipairs(options) do if name == state.tpCandidate then found = true; end end
         if not found then cfg.TPVariants[#cfg.TPVariants + 1] = state.tpCandidate; end
         if not cfg.Engaged then cfg.Engaged = state.tpCandidate; end
-        save_sets(); state.tpCandidate = '';
+        gm_save_or_warn(); state.tpCandidate = '';
     end
     if imgui.CollapsingHeader('ADVANCED  /  Commands & aftercast##gm_default_advanced') then
         imgui.TextWrapped('Commands: /gm tp next | /gm tp list | /gm tp <set name> | /gm overlay');
@@ -2657,11 +2959,18 @@ local function draw_action_manager()
                     imgui.SameLine();
                     if gm_library_confirm == (shared and 's' or 'j') .. key then
                         if imgui.Button('CONFIRM DELETE##gm_library_del_' .. key) then
+                            local oldActions = {};
+                            for n, rule in ipairs(state.actions) do oldActions[n] = rule; end
                             for n = #group.entries, 1, -1 do
                                 table.remove(state.actions, group.entries[n].index);
                             end
-                            save_sets(); gm_library_confirm = ''; gm_library_selected = '';
-                            state.status = 'Saved action rule removed.';
+                            if save_sets() then
+                                gm_library_confirm = ''; gm_library_selected = '';
+                                state.status = 'Saved action rule removed.';
+                            else
+                                state.actions = oldActions;
+                                state.status = 'Action rule deletion cancelled; save failed. ' .. state.status;
+                            end
                         end
                         imgui.SameLine();
                         if imgui.Button('CANCEL##gm_library_cancel_' .. key) then gm_library_confirm = ''; end
@@ -2693,7 +3002,9 @@ local function draw_action_manager()
                         imgui.SameLine();
                         if gm_library_confirm == key then
                             if imgui.Button('CONFIRM DELETE##' .. key) then
-                                table.remove(state.buffRules, i); save_sets(); state.lastDefault = nil;
+                                local removed = table.remove(state.buffRules, i);
+                                if not save_sets() then table.insert(state.buffRules, i, removed); end
+                                state.lastDefault = nil;
                                 gm_library_confirm = ''; gm_library_selected = '';
                             end
                             imgui.SameLine();
@@ -2732,8 +3043,17 @@ local function draw_action_manager()
     if imgui.Button('Add buff rule') then
         local id = tonumber(state.buffIdInput[1]);
         if id and id > 0 and id < 65535 and id == math.floor(id) and state.sets[state.buffRuleSet] then
+            local oldBuffRules = {};
+            for i, rule in ipairs(state.buffRules) do oldBuffRules[i] = rule; end
+            for i = #state.buffRules, 1, -1 do
+                local rule = state.buffRules[i];
+                if tonumber(rule.buffId) == id and (rule.job or 'Any') == state.buffRuleJob then
+                    table.remove(state.buffRules, i);
+                end
+            end
             state.buffRules[#state.buffRules + 1] = { buffId = id, set = state.buffRuleSet, job = state.buffRuleJob, priority = 0, enabled = true };
-            save_sets(); state.lastDefault = nil;
+            if not save_sets() then state.buffRules = oldBuffRules; end
+            state.lastDefault = nil;
         else state.status = 'Choose a valid numeric buff ID and existing set.'; end
     end
     for i, rule in ipairs(state.buffRules) do
@@ -2741,7 +3061,9 @@ local function draw_action_manager()
         imgui.Text(('%s (#%s) -> %s [%s]'):format(buffName or 'Buff', tostring(rule.buffId), tostring(rule.set), tostring(rule.job or 'Any')));
         imgui.SameLine();
         if imgui.SmallButton('Remove##buff_' .. i) then
-            table.remove(state.buffRules, i); save_sets(); state.lastDefault = nil; break;
+            local removed = table.remove(state.buffRules, i);
+            if not save_sets() then table.insert(state.buffRules, i, removed); end
+            state.lastDefault = nil; break;
         end
     end
         return;
@@ -2870,7 +3192,7 @@ local function draw_action_manager()
             end
         end
         imgui.SameLine();
-        if imgui.Button('Save rules') then save_sets(); end
+        if imgui.Button('Save rules') then gm_save_or_warn(); end
     end
 
 end
@@ -3148,12 +3470,16 @@ local function gm_draft_dirty()
     return false;
 end
 local function gm_clear_draft()
-    state.libraryDraft = nil; state.libraryDraftName = nil;
+    state.libraryDraft = nil; state.libraryDraftName = nil; state.libraryDraftCharacter = nil;
     state.libraryEditSlot = nil; state.librarySearch = { '' };
 end
 local function gm_commit_draft()
     local name = state.libraryDraftName;
-    if not name or not state.libraryDraft or not state.sets[name] then return false; end
+    if not name or not state.libraryDraft or not state.sets[name]
+        or not gm_character or state.libraryDraftCharacter ~= gm_character then
+        state.status = 'Editor belongs to another character or no set is selected. Reopen this set.';
+        return false;
+    end
     local old = state.sets[name];
     state.sets[name] = state.libraryDraft;
     if not save_sets() then
@@ -3974,7 +4300,7 @@ local function draw_set_editor()
     imgui.SameLine();
     imgui.PushStyleColor(21, { 0.32, 0.225, 0.085, 1.0 });
     imgui.PushStyleColor(22, { 0.46, 0.32, 0.12, 1.0 });
-    if imgui.Button('Save sets') then save_sets(); end
+    if imgui.Button('Save sets') then gm_save_or_warn(); end
     imgui.PopStyleColor(2);
     gm_png_control_skin('button_primary');
     gm_fantasy_action_accent(true);
@@ -4313,7 +4639,8 @@ end
 ashita.events.register('load', 'gearmaster_load', function()
     gm_character = gm_detect_character();
     if gm_character then load_sets(); load_overlay_settings(); end
-    scan_inventory();
+    state.inventoryRescanPending = gm_character ~= nil;
+    state.items = {};
 end);
 
 ashita.events.register('command', 'gearmaster_command', function(e)
@@ -4323,8 +4650,9 @@ ashita.events.register('command', 'gearmaster_command', function(e)
     local sub = args[2] and args[2]:lower() or '';
     if sub == 'overlay' then
         state.overlayVisible = not state.overlayVisible;
-        save_overlay_settings();
-        state.status = 'TP overlay ' .. (state.overlayVisible and 'on' or 'off');
+        if save_overlay_settings() then
+            state.status = 'TP overlay ' .. (state.overlayVisible and 'on' or 'off');
+        end
         return;
     end
     if sub == 'tp' then
@@ -4348,15 +4676,66 @@ ashita.events.register('command', 'gearmaster_command', function(e)
     if state.visible and not gm_request_editor_exit('hide') then return; end
     state.visible = not state.visible;
     update_menu_cursor(state.visible);
-    if state.visible then scan_inventory(); end
+    if state.visible and gm_character and state.dataLoaded then pcall(scan_inventory); end
 end);
 
+local gm_missing_character_frames = 0;
 ashita.events.register('d3d_present', 'gearmaster_present', function()
-    if not gm_character then
-        gm_character = gm_detect_character();
+    local detected = gm_detect_character();
+    if detected == nil and gm_character ~= nil then
+        gm_missing_character_frames = gm_missing_character_frames + 1;
+        -- Brief entity/party API gaps must not discard unsaved editor work.
+        -- Sensitive actions are independently blocked by gm_has_live_character().
+        if gm_missing_character_frames < 120 then detected = gm_character; end
+    else
+        gm_missing_character_frames = 0;
+    end
+    if detected ~= gm_character then
+        -- Stop automatic actions before switching profile; never save old state
+        -- into a new character's files. Re-enable Auto Equip manually.
+        state.autoEquip = false;
+        gm_character = detected;
+        state.sets, state.actions, state.defaults, state.buffRules = {}, {}, {}, {};
+        state.dataLoaded, state.saveBlocked = false, false;
+        state.selectedSet, state.selectedItem = 'TP', nil;
+        -- Invalidate every editor draft and pending UI action before loading a new profile.
+        state.libraryDraft, state.libraryDraftName, state.libraryDraftCharacter = nil, nil, nil;
+        state.libraryEditSlot, state.libraryPendingExit, state.libraryPendingSwitch = nil, nil, nil;
+        state.libraryShowUnsaved, state.librarySearch = false, { '' };
+        state.items, state.lastScan, state.inventoryRescanPending = {}, 0, (detected ~= nil);
+        state.newSetName, state.search, state.actionName = { '' }, { '' }, { '' };
+        state.actionLookup, state.buffLookup, state.buffIdInput = { '' }, { '' }, { '0' };
+        state.actionSet, state.buffRuleSet, state.buffRuleJob = '', '', 'Any';
+        state.spellPrecastSet, state.spellMidcastSet, state.tpCandidate = '', '', '';
+        state.overlayEdit, state.overlayEditStarting = false, false;
+        gm_action_page, gm_action_return_to_rules = 'overview', false;
+        gm_library_selected, gm_library_confirm = '', '';
+        state.pendingAction, state.pendingRestore, state.pendingDelete = nil, nil, nil;
+        state.lastDefault, state.lastCombat, state.lastJob = nil, nil, nil;
+        state.legacyImportDone = false;
+        state.selectedSlot, state.selectedCategory, state.selectedJob = 'Main', 'TP', 'Any';
+        state.buffStateKey, state.buffDiagnostic, state.lastBuffCheck = '', 'Not checked', 0;
+        state.lastDefaultEquip, state.returnStatus, state.lastAction = 0, 'No action pending', 'None';
+        state.overlaySettings = { x = 24, y = 180, size = 1.0, color = { 0.90, 0.74, 0.46, 1.0 } };
+        state.overlayVisible, state.equipmentIconMode = true, 'FFXI item icons';
         if gm_character then
-            load_sets(); load_overlay_settings();
-            state.status = 'Character profile: ' .. gm_character;
+            load_sets();
+            load_overlay_settings();
+            if state.dataLoaded then state.status = 'Character profile: ' .. gm_character .. ' (Auto Equip OFF)'; end
+        else
+            state.status = 'Waiting for character login (Auto Equip OFF).';
+        end
+    end
+    if state.inventoryRescanPending and state.dataLoaded then
+        -- Wait for the player job and inventory manager to become available.
+        local ready = false;
+        pcall(function()
+            local player = AshitaCore:GetMemoryManager():GetPlayer();
+            ready = player ~= nil and type(player:GetMainJob()) == 'number' and player:GetMainJob() > 0;
+        end);
+        if ready then
+            local ok = pcall(scan_inventory);
+            if ok then state.inventoryRescanPending = false; end
         end
     end
     if state.dataLoaded then tick_defaults(); end
@@ -4485,11 +4864,13 @@ ashita.events.register('d3d_present', 'gearmaster_present', function()
                 if decoded and not read_file(data_path()) then
                     imgui.TextWrapped('Legacy test sets found. Import ONLY on the first character. Original file stays untouched.');
                     if imgui.Button('Import legacy sets into THIS character') then
-                        state.sets = decoded.sets;
-                        state.actions = decoded.actions;
-                        state.defaults = decoded.defaults;
-                        state.buffRules = decoded.buffRules;
-                        if save_sets() then state.legacyImportDone = true; end
+                        local oldSets, oldActions, oldDefaults, oldBuffs = state.sets, state.actions, state.defaults, state.buffRules;
+                        state.sets, state.actions, state.defaults, state.buffRules = decoded.sets, decoded.actions, decoded.defaults, decoded.buffRules;
+                        if save_sets() then
+                            state.legacyImportDone = true;
+                        else
+                            state.sets, state.actions, state.defaults, state.buffRules = oldSets, oldActions, oldDefaults, oldBuffs;
+                        end
                     end
                 end
             end
@@ -4562,11 +4943,17 @@ ashita.events.register('d3d_present', 'gearmaster_present', function()
                                         state.status = 'Unsaved edits: save or cancel editing before deleting this set.';
                                         state.pendingDelete = nil;
                                     else
+                                    local removed = state.sets[name];
                                     state.sets[name] = nil;
-                                    if state.libraryDraftName == name then state.libraryDraft = nil; state.libraryDraftName = nil; state.libraryEditSlot = nil; end
-                                    state.pendingDelete = nil;
-                                    if state.selectedSet == name then state.selectedSet = 'TP'; end
-                                    if save_sets() then state.status = ('Set "%s" deleted and backed up.'):format(name); end
+                                    if save_sets() then
+                                        if state.libraryDraftName == name then gm_clear_draft(); end
+                                        state.pendingDelete = nil;
+                                        if state.selectedSet == name then state.selectedSet = 'TP'; end
+                                        state.status = ('Set "%s" deleted and backed up.'):format(name);
+                                    else
+                                        state.sets[name] = removed;
+                                        state.status = 'Set deletion cancelled; save failed. ' .. state.status;
+                                    end
                                     end
                                 end
                                 if imgui.Button(('Cancel##delete_%s'):format(name), { 78, 27 }) then state.pendingDelete = nil; end
@@ -4635,6 +5022,7 @@ ashita.events.register('d3d_present', 'gearmaster_present', function()
                         end
                         state.libraryDraft = draft;
                         state.libraryDraftName = state.selectedSet;
+                        state.libraryDraftCharacter = gm_character;
                         state.libraryEditSlot = nil;
                         state.librarySearch = { '' };
                     end
@@ -4759,7 +5147,14 @@ ashita.events.register('d3d_present', 'gearmaster_present', function()
             imgui.PushStyleColor(22, { 0.43, 0.32, 0.15, 1.0 });
             imgui.PushStyleColor(23, { 0.52, 0.37, 0.17, 1.0 });
             imgui.PushStyleColor(0, { 0.99, 0.91, 0.74, 1.0 });
-            if imgui.Button('SAVE ALL SETS##gm_royal_save', { 185, 35 }) then save_sets(); end
+            if imgui.Button('SAVE ALL SETS##gm_royal_save', { 185, 35 }) then
+                if gm_draft_dirty() then
+                    state.status = 'UNSAVED EDITOR DRAFT: use SAVE CHANGES in the editor first. Save All cancelled.';
+                    state.libraryShowUnsaved = true;
+                else
+                    gm_save_or_warn();
+                end
+            end
             imgui.PopStyleColor(4);
         end
         -- Shared modal stays alive even when navigation or /gm requests an exit.
