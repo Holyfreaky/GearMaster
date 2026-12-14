@@ -1,0 +1,47 @@
+GearMaster 1.0.0 - Third-party notices and attribution
+=====================================================
+
+Project author: Holyfreaky
+Development: AI-assisted (ChatGPT); direction and in-game testing by Holyfreaky.
+
+1. Packer - augment decoding and definitions
+   Original project: ThornyFFXI/Packer and its contributors
+   Source: https://github.com/ThornyFFXI/Packer
+   Reference: Packer 1.15b
+   License: GNU General Public License, version 3 (GPL-3.0)
+   Adapted material: augment parsing approach and augment definitions
+   from augments.cpp and build/resources/packer/augments.xml.
+   Modifications: Relevant decoder logic ported from C++ to Lua;
+   augment definitions converted and embedded in GearMaster.lua;
+   results integrated with GearMaster tooltips.
+   See LICENSE and PACKER_GPL_NOTICE.txt. Retain original notices.
+
+2. Royal interface artwork
+   Per project author Holyfreaky, the blue-and-gold Royal interface
+   graphics in assets/ were generated with AI assistance specifically
+   for GearMaster. No third-party artwork was intentionally supplied
+   for direct redistribution. This is a provenance statement based on
+   the author's account, NOT independent proof of originality or
+   exclusive rights. The assets have not received a legal clearance.
+   Please review all art before public distribution.
+
+3. Final Fantasy XI and Ashita
+   GearMaster is an independent, unofficial community addon.
+   It is NOT affiliated with, endorsed by, sponsored by, or officially
+   supported by Square Enix, the Final Fantasy XI team, or Ashita.
+   FINAL FANTASY XI and related names and game assets are the property
+   of their respective rights holders. Item icons are requested from
+   the installed game/Ashita environment at runtime; no separate
+   copied FFXI icon pack is included in this archive.
+
+4. Runtime dependencies
+   GearMaster.lua uses modules provided by Ashita and the Lua runtime.
+   They are not redistributed as separate binaries in this package.
+
+5. Distribution and licensing
+   The GearMaster code is distributed under GPL-3.0 in view of the
+   incorporated Packer GPL material. See LICENSE. GPL compliance does
+   not itself establish permission for independently owned artwork,
+   trademarks or other third-party assets.
+
+This notice does not constitute a legal opinion or guarantee.

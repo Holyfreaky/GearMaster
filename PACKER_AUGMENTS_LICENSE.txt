@@ -1,0 +1,6 @@
+Augment resource definitions adapted from ThornyFFXI/Packer 1.15b:
+https://github.com/ThornyFFXI/Packer
+Source: build/resources/packer/augments.xml
+License: GNU General Public License version 3 (GPL-3.0).
+See PACKER_GPL-3.0_LICENSE.txt for the license text.
+GearMaster includes modified/transcribed data definitions and Lua decoder logic.
