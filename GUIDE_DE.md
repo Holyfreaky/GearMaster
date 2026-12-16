@@ -1,6 +1,6 @@
 # GearMaster – Vollständige Anleitung (Deutsch)
 
-**Version 2.0.2 · Ashita v4 · Final Fantasy XI**
+**Version 2.0.3 · Ashita v4 · Final Fantasy XI**
 Von Holyfreaky · Kostenlos und quelloffen (GPL-3.0)
 
 GearMaster baut deine Gear-Sets und wechselt sie automatisch: Idle, TP, Weaponskills, Zauber, Fähigkeiten, Begleiter, Buffs, Wetter, HP und vieles mehr. Alles geht per Klick in einem Fenster im Spiel. Du musst keine einzige Zeile Lua schreiben.
@@ -245,7 +245,7 @@ GearMaster **misst** die echte Zauberzeit jedes Zaubers selbst (Start → fertig
 Fast Cast zählt trotzdem voll: Das Precast-Set geht **vor** dem Zauber zum Server, das Zwischen-Set direkt danach.
 
 #### Job Abilities und Pet Abilities
-**Rule scope**: eine **bestimmte Aktion** oder **All actions of this type** (alle dieser Art). Set und Job wählen, **Add action rule** klicken.
+**Rule scope**: eine **bestimmte Aktion** oder **All actions of this type** (alle dieser Art). Set und Job wählen, **SAVE RULE** klicken.
 
 Für Blood Pacts und Ready-Moves gibt es einen einfacheren Weg auf der Seite **Pet Actions**.
 

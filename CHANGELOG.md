@@ -1,5 +1,14 @@
 # Changelog
 
+## 2.0.3 — Fixes from an external code review
+- Ranged & Items: saving Preshot or Midshot no longer erases the other one. The form now shows what is saved for the chosen job, both phases are saved together, and saved ranged rules can be removed.
+- Augmented items: IMPORT EQUIPPED and the Saved Sets editor now keep the augment identity of the chosen copy, so the right copy is equipped. The editor list shows the augments of each copy. Identical copies without saved augment data (older sets) are no longer treated as ambiguous.
+- Spells & Abilities: the "Save rules" button (it saved without taking over the current selection) was removed; "SAVE RULE" stores the selection.
+- Backups: repeated failed saves can no longer push older backups out of the history.
+- "Ability" and "Job Ability" are one rule type now; duplicate rules in older profiles are merged when loading (the later rule wins).
+- README: notes for server staff (what precision mode, smart cast and memory reads do).
+- Hardening after a full security review: equipment packets are capped at 80 per second (normal play needs far less), memory pointers are range-checked before reading, and overlay.json is checked for size and nesting before it is read.
+
 ## 2.0.2 — Public release
 - First public release. Full guides in English, German, Spanish and French (GUIDE_*.md).
 - Cleaned package: internal test notes and unused graphics removed; license notices collected in `licenses/`.

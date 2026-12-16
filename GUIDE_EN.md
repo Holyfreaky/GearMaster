@@ -1,6 +1,6 @@
 # GearMaster – Complete Guide (English)
 
-**Version 2.0.2 · Ashita v4 · Final Fantasy XI**
+**Version 2.0.3 · Ashita v4 · Final Fantasy XI**
 By Holyfreaky · Free and open source (GPL-3.0)
 
 GearMaster builds your gear sets and swaps them automatically: idle, TP, weaponskills, spells, abilities, pets, buffs, weather, HP and much more. Everything is done with clicks in an in-game window. You never have to write a single line of Lua.
@@ -243,7 +243,7 @@ GearMaster **measures** the real cast time of every spell itself (start → fini
 Fast Cast still counts fully: the Precast set goes to the server **before** the spell, the Interim set right after it.
 
 #### Job Abilities and Pet Abilities
-**Rule scope**: a **specific action** or **All actions of this type**. Choose set and job, click **Add action rule**.
+**Rule scope**: a **specific action** or **All actions of this type**. Choose set and job, click **SAVE RULE**.
 
 For Blood Pacts and Ready moves there is a simpler way on the **Pet Actions** page.
 

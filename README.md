@@ -2,7 +2,7 @@
 
 **Gear sets and automatic gear swaps for Final Fantasy XI (Ashita v4) – no Lua required.**
 
-By Holyfreaky · Version 2.0.2 · Free and open source (GPL-3.0)
+By Holyfreaky · Version 2.0.3 · Free and open source (GPL-3.0)
 
 GearMaster is for players who want the precision of LuAshitacast without writing code. Build your sets with clicks, tell GearMaster when to wear them, and it swaps your gear in the right order – precast before the action, midcast right after it.
 
@@ -44,6 +44,15 @@ The full list with explanations is in the guides.
 ## Compatibility
 
 Mainly tested on a private server with Ashita v4. Retail and other servers may behave differently. Do not run GearMaster and LuAshitacast at the same time.
+
+## Notes for server staff
+
+GearMaster only changes equipment. It never starts an action by itself:
+- **Precision mode** holds back the player's *own* action packet for a moment, sends the equipment packets, then sends the same, unchanged action packet. No action is added, repeated or changed. It can be switched off with `/gm precision off` (classic timing).
+- **Smart cast** (`/gm cast`) runs only when the player presses it: one command gives at most one spell, a lower tier of the spell the player named.
+- **Memory reads**: the Vana'diel clock and the weather are read from the client's memory (read-only, signatures from LuAshitacast). Nothing is written to game memory.
+- **Packet volume**: equipment packets (0x50/0x51) are capped at 80 per second; a full set is one packet or up to 16. GearMaster only sends packets for items the player actually has in inventory or wardrobes.
+- **Files and network**: GearMaster only reads and writes files in its own `data` folder and never connects to the internet. Profile files are size- and structure-checked before they are used.
 
 ## License and credits
 

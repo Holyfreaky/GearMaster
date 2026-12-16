@@ -1,6 +1,6 @@
 addon.name    = 'GearMaster';
 addon.author  = 'Holyfreaky';
-addon.version = '2.0.2';
+addon.version = '2.0.3';
 addon.desc    = 'Gear sets and automatic gear swaps for Ashita v4 - no Lua required.';
 addon.link    = 'https://www.ashitaxi.com/';
 
@@ -530,8 +530,14 @@ local function load_overlay_settings()
     if not path then return; end
     local f = io.open(path, 'rb');
     if not f then return; end
-    local raw = f:read(2097153); f:close();
-    if not raw or #raw > 2097152 then return; end
+    local raw = f:read(65537); f:close();
+    if not raw or #raw > 65536 then return; end
+    -- v2.0.3: overlay.json is flat; refuse deep nesting before the decoder sees it.
+    local depth = 0;
+    for c in raw:gmatch('[%[%]{}]') do
+        depth = depth + ((c == '{' or c == '[') and 1 or -1);
+        if depth > 4 or depth < 0 then return; end
+    end
     local ok, settings = pcall(json.decode, raw);
     if not ok or type(settings) ~= 'table' then return; end
     local o = state.overlaySettings;
@@ -916,6 +922,23 @@ end
 
 -- Make a verified backup BEFORE committing the new profile. Windows rename
 -- does not overwrite existing archives. Never discard damaged generations.
+-- v2.0.3: "Ability" and "Job Ability" are the same kind of rule. Old profiles may hold
+-- both for one action; they are merged here (the later rule wins, as it did in matching).
+function state.normalizeActions(list)
+    if type(list) ~= 'table' then return {}; end
+    local out, seen = {}, {};
+    for i = #list, 1, -1 do
+        local r = list[i];
+        if type(r) == 'table' then
+            if r.actionType == 'Ability' then r.actionType = 'Job Ability'; end
+            local key = table.concat({ tostring(r.actionType), tostring(r.name):lower(), tostring(r.job or 'Any'),
+                tostring(r.phase or ''), tostring(r.scope or '') }, '|');
+            if not seen[key] then seen[key] = true; table.insert(out, 1, r); end
+        end
+    end
+    return out;
+end
+
 local function rotate_backups(path)
     local current = read_file(path);
     if not current or not validate_data(current) then return false; end
@@ -927,7 +950,9 @@ local function rotate_backups(path)
         if err then return false; end
         if data then
             if validate_data(data) then
-                history[#history + 1] = data;
+                -- v2.0.3: a failed earlier rotation can leave two identical neighbours;
+                -- count them once so repeated failures never push older versions out.
+                if history[#history] ~= data then history[#history + 1] = data; end
             else
                 local moved = false;
                 for n = 1, 100 do
@@ -977,7 +1002,7 @@ local function load_sets()
     end
     loaded_profile = raw;
     state.sets = decoded.sets;
-    state.actions = decoded.actions;
+    state.actions = state.normalizeActions(decoded.actions);
     state.defaults = decoded.defaults;
     state.buffRules = decoded.buffRules or {};
     state.dataLoaded = true;
@@ -2268,6 +2293,7 @@ local function import_equipped_as_new_set()
                     container = containers[1].name,
                     containerId = containerId,
                     index = itemIndex,
+                    extraHex = gm_extra_hex(item), -- v2.0.3: keeps the augment identity of this copy
                 };
                 for _, c in ipairs(containers) do
                     if c.id == containerId then
@@ -2295,7 +2321,7 @@ local function import_equipped_as_new_set()
     state.status = ('Imported %d equipped slots into new set "%s".'):format(count, name);
 end
 
-local action_types = { 'Weaponskill', 'Job Ability', 'Spell', 'Ability', 'Pet Ability' };
+local action_types = { 'Weaponskill', 'Job Ability', 'Spell', 'Pet Ability' };
 
 local function add_action_rule()
     local name = (state.actionName[1] or ''):gsub('^%s+', ''):gsub('%s+$', '');
@@ -2408,6 +2434,15 @@ end
 -- item has no augments: only equip such a legacy entry when the ID is unique.
 -- Raw Extra matching is deliberately strict; custom server formats are stored
 -- verbatim and cannot safely be decoded or normalized without server evidence.
+-- v2.0.3: short augment text for item lists ("STR+10, Attack+15 ..."); '' without augments.
+function state.augmentShort(hex)
+    local ok, text = pcall(gm_decode_augments, hex);
+    if not ok or type(text) ~= 'string' or text == '' then return ''; end
+    text = text:gsub('\n', ', ');
+    if #text > 48 then text = text:sub(1, 45) .. '...'; end
+    return '(' .. text .. ')';
+end
+
 local function gm_find_saved_item(saved, claimed, scan)
     local wanted_id = tonumber(saved.id);
     if not wanted_id then return nil, nil; end
@@ -2462,6 +2497,23 @@ local function gm_find_saved_item(saved, claimed, scan)
             end
         end
         return matches[1][1], matches[1][2];
+    end
+    -- v2.0.3: no augment identity saved (older sets). Copies whose extra data is
+    -- identical are interchangeable; the saved bag/position wins if it still holds one.
+    if #matches > 1 then
+        local first, same = nil, true;
+        for _, m in ipairs(matches) do
+            local ok, extra = pcall(function() return gm_extra_hex(inventory:GetContainerItem(m[1], m[2])); end);
+            extra = ok and extra and extra:gsub('%s+', ''):upper() or '';
+            if first == nil then first = extra; elseif extra ~= first then same = false; end
+        end
+        if same then
+            local old_bag, old_idx = tonumber(saved.containerId), tonumber(saved.index);
+            for _, m in ipairs(matches) do
+                if m[1] == old_bag and m[2] == old_idx then return m[1], m[2]; end
+            end
+            return matches[1][1], matches[1][2];
+        end
     end
     local reason = #matches > 1 and 'ambiguous' or (seenId and 'augment mismatch'
         or (scanError and 'scan incomplete' or 'not found'));
@@ -2567,6 +2619,26 @@ function state.slotCheck(target)
     return ok and result == true;
 end
 
+-- v2.0.3: hard ceiling for equipment packets (0x50/0x51): at most 80 in any second.
+-- Normal play needs far less (a full set is one 0x51 or up to 16 x 0x50).
+state.packetLog = {};
+function state.packetAllow(n)
+    local now = os.clock();
+    local log, keep = state.packetLog, {};
+    for _, t in ipairs(log) do if now - t < 1.0 then keep[#keep + 1] = t; end end
+    if #keep + (n or 1) > 80 then
+        state.packetLog = keep;
+        if not state.packetLimitNoted or now - state.packetLimitNoted > 5 then
+            state.packetLimitNoted = now;
+            state.log('PACKET LIMIT reached (80 equip packets per second) - waiting');
+        end
+        return false;
+    end
+    for _ = 1, (n or 1) do keep[#keep + 1] = now; end
+    state.packetLog = keep;
+    return true;
+end
+
 function state.markSent(target, now)
     target.sentAt = now;
     state.slotIntent = state.slotIntent or {};
@@ -2582,6 +2654,7 @@ function state.requestSlot(target, now)
         return true;
     end
     if not state.slotCheck(target) then return false; end
+    if not state.packetAllow(1) then return false; end
     local ok, result = pcall(function()
         return AshitaCore:GetPacketManager():AddOutgoingPacket(0x50,
             { 0, 0, 0, 0, target.idx, target.slot, target.bag, 0 }) ~= false;
@@ -2594,6 +2667,7 @@ end
 -- v1.6.0: empty a slot (0x50 with item index 0). Used to free an item that is
 -- worn in another slot before it is moved (e.g. a ring from Ring1 to Ring2).
 function state.requestUnequip(slot, bag)
+    if not state.packetAllow(1) then return false; end
     local ok, result = pcall(function()
         return AshitaCore:GetPacketManager():AddOutgoingPacket(0x50, { 0, 0, 0, 0, 0, slot, bag, 0 }) ~= false;
     end);
@@ -2610,6 +2684,10 @@ function state.requestBatch(targets, now)
         if target.empty or state.slotCheck(target) then valid[#valid + 1] = target; else failed[#failed + 1] = target; end
     end
     if #valid == 0 then return sent, failed, 'none'; end
+    if not state.packetAllow(1) then
+        for _, target in ipairs(valid) do failed[#failed + 1] = target; end
+        return sent, failed, 'limit';
+    end
     local packet = {};
     for i = 1, 72 do packet[i] = 0; end
     packet[5] = #valid;
@@ -3346,7 +3424,7 @@ function state.memTime()
     if not state.pVanaTime or state.pVanaTime == 0 then return nil; end
     local ok, raw = pcall(function()
         local ptr = ashita.memory.read_uint32(state.pVanaTime + 0x34);
-        if ptr == 0 then return nil; end
+        if type(ptr) ~= 'number' or ptr < 0x10000 or ptr > 0x7FFF0000 then return nil; end
         return ashita.memory.read_uint32(ptr + 0x0C) + 92514960;
     end);
     if ok and type(raw) == 'number' then return raw; end
@@ -3357,7 +3435,7 @@ function state.memWeather()
     if not state.pWeather or state.pWeather == 0 then return nil; end
     local ok, w = pcall(function()
         local ptr = ashita.memory.read_uint32(state.pWeather + 0x02);
-        if ptr == 0 then return nil; end
+        if type(ptr) ~= 'number' or ptr < 0x10000 or ptr > 0x7FFF0000 then return nil; end
         return ashita.memory.read_uint8(ptr);
     end);
     if ok and type(w) == 'number' and w <= 19 then return w; end
@@ -4850,6 +4928,18 @@ function state.drawRangedItems()
     if job == 'Unknown' then imgui.Text('Waiting for main job detection.'); return; end
     local f = state.riForm or { pre = '', mid = '', job = job, item = { '' }, itemSet = '', itemJob = job, search = { '' } };
     state.riForm = f;
+    -- v2.0.3: the form always starts from what is saved for the chosen job, so saving
+    -- one phase never wipes the other one.
+    local function saved_ranged(forJob, phase)
+        for _, r in ipairs(state.actions) do
+            if r.actionType == 'Ranged' and (r.job or 'Any') == forJob and (r.phase or 'Precast') == phase then return r.set or ''; end
+        end
+        return '';
+    end
+    if f.loadedFor ~= f.job .. '|' .. job then
+        f.pre, f.mid = saved_ranged(f.job, 'Precast'), saved_ranged(f.job, 'Midcast');
+        f.loadedFor = f.job .. '|' .. job;
+    end
     local names = state.setChoices(job);
     local function setCombo(label, current, allowNone)
         local picked;
@@ -4876,20 +4966,43 @@ function state.drawRangedItems()
     -- RANGED ---------------------------------------------------------------
     imgui.TextColored(gold, 'RANGED ATTACK  /  PRESHOT & MIDSHOT');
     imgui.TextWrapped('Preshot is worn when you start shooting (Snapshot, Rapid Shot). Midshot is worn while the shot flies (Ranged Accuracy, Ranged Attack, damage). In precision mode both are sent together with the shot, in the right order.');
-    for _, r in ipairs(state.actions) do
+    for i, r in ipairs(state.actions) do
         if r.actionType == 'Ranged' and ((r.job or 'Any') == 'Any' or r.job == job) then
             imgui.TextColored(dim, ('  saved: %s  ->  %s  [%s]'):format(r.phase == 'Midcast' and 'Midshot' or 'Preshot', tostring(r.set), tostring(r.job or 'Any')));
+            imgui.SameLine();
+            if imgui.SmallButton('Remove##gm_ri_rdel_' .. i) then
+                local removed = table.remove(state.actions, i);
+                if gm_save_or_warn() then
+                    state.status = 'Ranged rule removed.';
+                    f.loadedFor, state.lastDefault = nil, nil;
+                else
+                    table.insert(state.actions, i, removed);
+                end
+                break;
+            end
         end
     end
     imgui.PushItemWidth(300);
     local pick = setCombo('Preshot set##gm_ri_pre', f.pre, true); if pick then f.pre = pick; end
     pick = setCombo('Midshot set##gm_ri_mid', f.mid, true); if pick then f.mid = pick; end
-    pick = jobCombo('Job##gm_ri_job', f.job); if pick then f.job = pick; end
+    pick = jobCombo('Job##gm_ri_job', f.job); if pick and pick ~= f.job then f.job = pick; f.loadedFor = nil; end
     imgui.PopItemWidth();
     if imgui.Button('SAVE RANGED SETS##gm_ri_save', { 190, 28 }) then
-        local ok1 = state.saveActionRule({ actionType = 'Ranged', name = 'Ranged', phase = 'Precast', scope = 'all', set = f.pre, job = f.job, enabled = true });
-        local ok2 = ok1 and state.saveActionRule({ actionType = 'Ranged', name = 'Ranged', phase = 'Midcast', scope = 'all', set = f.mid, job = f.job, enabled = true });
-        if ok1 and ok2 then state.status = 'Ranged sets saved (' .. f.job .. ').'; end
+        -- One save for both phases: either both are stored or nothing changes.
+        local old = {};
+        for i, r in ipairs(state.actions) do old[i] = r; end
+        for i = #state.actions, 1, -1 do
+            local r = state.actions[i];
+            if r.actionType == 'Ranged' and (r.job or 'Any') == f.job then table.remove(state.actions, i); end
+        end
+        if f.pre ~= '' then state.actions[#state.actions + 1] = { actionType = 'Ranged', name = 'Ranged', phase = 'Precast', scope = 'all', set = f.pre, job = f.job, enabled = true }; end
+        if f.mid ~= '' then state.actions[#state.actions + 1] = { actionType = 'Ranged', name = 'Ranged', phase = 'Midcast', scope = 'all', set = f.mid, job = f.job, enabled = true }; end
+        if gm_save_or_warn() then
+            state.status = ('Ranged sets saved (%s): Preshot %s, Midshot %s.'):format(f.job, f.pre ~= '' and f.pre or 'none', f.mid ~= '' and f.mid or 'none');
+            state.lastDefault = nil;
+        else
+            state.actions = old;
+        end
     end
     imgui.Spacing(); imgui.Separator(); imgui.Spacing();
 
@@ -6721,15 +6834,13 @@ local function draw_action_manager()
             end
         end
     else
-        if imgui.Button('Add action rule') then
+        if imgui.Button('SAVE RULE##gm_add_action_rule') then
             add_action_rule();
             if gm_action_return_to_rules and state.status and state.status:match('^Action ') and state.status:find(' is linked to set ', 1, true) then
                 gm_action_page = 'rules';
                 gm_action_return_to_rules = false;
             end
         end
-        imgui.SameLine();
-        if imgui.Button('Save rules') then gm_save_or_warn(); end
     end
 
 end
@@ -9143,10 +9254,12 @@ ashita.events.register('d3d_present', 'gearmaster_present', function()
                         for i, item in ipairs(state.items) do
                             if slot_matches(item, slot) and (query == '' or item.name:lower():find(query, 1, true)) then
                                 shownCount = shownCount + 1;
-                                if imgui.Selectable(('%s  [%s]##gm_edit_item_%d'):format(item.name, item.container, i), false) then
+                                local aug = state.augmentShort(item.extraHex);
+                                if imgui.Selectable(('%s  [%s]%s##gm_edit_item_%d'):format(item.name, item.container, aug ~= '' and ('  ' .. aug) or '', i), false) then
                                     state.libraryDraft[slot] = {
                                         id = item.id, name = item.name, container = item.container,
                                         containerId = item.containerId, index = item.index,
+                                        extraHex = item.extraHex, -- v2.0.3: right copy of augmented items
                                     };
                                     state.status = 'Draft updated: ' .. slot .. ' -> ' .. item.name .. '. Save to persist.';
                                 end
