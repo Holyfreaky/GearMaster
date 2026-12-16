@@ -1,5 +1,73 @@
 # Changelog
 
+## 2.0.2 — Public release
+- First public release. Full guides in English, German, Spanish and French (GUIDE_*.md).
+- Cleaned package: internal test notes and unused graphics removed; license notices collected in `licenses/`.
+- Last German button label translated; clearer text about slot symbols.
+
+## 2.0.1 — Several weather elements in one condition
+- Situations > "Weather is": one toggle per element plus "None", several at once (e.g. Fire + Ice + Thunder), and "double only". Old single-weather rules keep working.
+
+## 2.0.0 — New Action Manager layout and Situations builder
+- Action Manager: side navigation (Every day / Special cases / Tools) instead of tiles; new overview with Auto Equip / Precision toggles, RIGHT NOW (state, worn set, reason, gear check, last action), one summary card per area and NEEDS ATTENTION (wrong slots with "Open set", gear issues, auto equip off).
+- Situations: rules listed as readable sentences (green = matches now, on/off, Edit); a three-step builder (WHEN / AND ALSO / THEN WEAR) that shows only the conditions you add, each with a live yes/no, importance Low/Normal/High, a sentence preview and delete with confirmation.
+- Saved data is unchanged; all 1.x profiles keep working.
+
+## 1.9.1 — Smart cast respects level sync
+- `/gm cast` checks the spell level for the current main and sub job level, so Level Sync and level caps step down too (Thunder IV at sync 70 → Thunder III). Job point spells only at level 99.
+
+## 1.9.0 — Smart cast for macros
+- `/gm cast <spell> <target>` casts the highest tier from the named one downwards that is learned, off recast and affordable with current MP (e.g. Cure IV → III → II → Cure), and reports what it skipped. MP is ignored under Manafont/Manawell. The resulting `/ma` command uses the normal precast/midcast rules. Targets: `<t>`, `<me>`, `<st>`, `<stpc>`, `<bt>`, `<p1>` …
+
+## 1.8.2 — Idle / Engaged while a pet is out
+- PET ACTIONS > "WHILE A PET IS OUT": an Idle set and an Engaged set used while any pet is out (e.g. perpetuation gear), plus an own Idle set per pet (e.g. Carbuncle). Buff sets, Situations and Resting still win; when the pet is gone the normal sets return.
+
+## 1.8.1 — Blood Pact groups, new PET ACTIONS page
+- Delay gear for command groups: "All Blood Pacts: Rage", "All Blood Pacts: Ward" (SMN) and "All Ready moves" (BST), detected from the ability's recast timer like LuAshitacast. A rule with a specific name (e.g. Elemental Siphon) wins.
+- PET ACTIONS rebuilt: status line (pet, current move, last move seen), box 1 for your own command, box 2 for gear while the pet performs a move, a rule table that marks the rule in use, removal only via Edit, collapsible help.
+- Removed the misleading hint to create a "Blood Pact: Rage" Job Ability rule.
+
+## 1.8.0 — Slot Check, Pet Actions, Late Midcast
+- Slot check: an item saved in a slot where it cannot be worn (e.g. a neck item under Hands) is never sent. Reported once after loading, with `/gm check`, in Actions > Advanced > SET CHECK and as a red frame in Saved Sets. Saving such a set is blocked; the Set Maker refuses the assignment.
+- Pet actions (Actions > PET ACTIONS): wear a set while the pet performs a move (Blood Pacts, Ready moves, automaton and luopan/wyvern actions), per move name or for all moves. Also available as the Situation trigger "Pet Action". Ends on the pet's completion packet, an interrupt, or a timer (4 s for abilities, cast time + 1 s for spells).
+- Late midcast: "Swap Midcast just before the spell finishes" (spell editor and Situations), with an optional interim set worn during the cast. GearMaster measures each spell's real cast time (shortest of the last five) and swaps a configurable lead time before the end (Actions > Advanced, default 0.8 s). The first cast after loading uses normal timing while it measures.
+- New command: `/gm check`.
+
+## 1.7.0 — Order, Empty Slots, Conditions, Encumbrance
+- "Take off" set entries (empty a slot when the set is worn), in Set Maker and Saved Sets editor.
+- Swap order: weapons first, then HP/MP gains before losses (option in Actions > Advanced); per-slot Early/Late override.
+- Encumbrance (packet 0x1B): sealed slots are skipped automatically.
+- New Situation conditions: moon phase / moon %, hour range, action target, MP% after cast, main weapon, buff stacks, party size, pet HP%/TP, and OR logic.
+- Situations are re-checked every 0.3 s (was 1 s).
+- Fix (classic mode): spells were lost when the FastCast set was already fully on (packet blocked, then un-blocked). Fix: precision mode blocks only after the copy is queued. Fix: no premature "VERIFIED after 0 ms".
+
+## 1.6.1 — Hotfix
+- Fixed a crash when opening Actions > RANGED & ITEMS (`BeginChild` needs ImGuiChildFlags, not a boolean).
+- Precision mode resend guard narrowed from 3 s to 1.5 s.
+
+## 1.6.0 — Precision & Options Update
+- Precision mode (default on): actions with a rule are held back briefly; gear is sent first, then the action, then the Midcast/Midshot set — the same packet order principle as LuAshitacast. Toggle with `/gm precision on|off` or in Actions > Advanced.
+- Ranged attacks (Preshot/Midshot) and item use as new triggers (Actions > RANGED & ITEMS, Situations).
+- Items already worn in the right slot stay on; an item worn in another slot is unequipped first, then moved.
+- Modes: user-defined switches (Actions > MODES), `/gm mode`, usable as a Situation condition, shown in the overlay.
+- New Situation conditions: element matches weather/day, buff active/missing, target HP%, distance, level below, mode.
+- Macro commands: `/gm help`, `/gm status`, `/gm auto`, `/gm set <set> [seconds]`, `/gm set off`, `/gm equip <slot> <item>`, `/gm mode`, `/gm naked`, `/gm lockstyle <set>|off`, `/gm precision`.
+- Precision and set-packet options are saved per character. Weather changes take effect immediately.
+
+## 1.0.3 — Stability & Data Integrity Update
+- Clear Royal Set Editor drafts, pending confirmations, selection state and cached inventory on character changes.
+- Bind set-editor drafts to the originating character to prevent cross-profile edits.
+- Keep Auto Equip disabled after character switching; rescan inventory when the new player job is available.
+- Prevent backup-manager nil-path crashes while waiting for login.
+- Check previously ignored save results and avoid false save-success messages.
+- Roll back selected failed deletions; retain other unsaved edits in memory for retry.
+- Verify overlay temporary writes and attempt recovery when replacement fails.
+- Improve sets.json recovery messages and preserve existing backup history.
+- Retain v1.0.2 buff detection, backup restoration and Royal UI.
+- Block backup creation/restoration while logged out, with a waiting-for-login message.
+- Character-switching, logout backup guard, backup restore and Mighty Guard behavior tested in Ashita v4 by a user.
+- Simulated save-failure error reporting and exhaustive backup rotation remain unverified.
+
 ## 1.0.0 — First release
 - Beginner-friendly visual equipment and set management
 - Royal UI with consistent equipment and catalog tiles
@@ -13,3 +81,12 @@
 - Updated Packer attribution and modification notice
 - Added third-party notices and GitHub README
 - No changes to GearMaster.lua or gameplay logic
+
+## 1.0.2 — Stability Update
+- Character-specific profile directories in `data/<character>/`, created automatically.
+- Legacy character data copied safely on migration; original files retained.
+- Improved character profile switching and safer save-result handling.
+- Backup restoration now preserves buff rules.
+- Fixed active buff detection on Ashita v4, including Mighty Guard.
+- Buff sets return to the applicable idle/TP set after buff expiration.
+- Release archive includes an empty `data/` directory, without player profiles.

@@ -1,47 +1,55 @@
-# GearMaster 1.0
+# GearMaster
 
-**By Holyfreaky · Developed with AI assistance (ChatGPT)**
+**Gear sets and automatic gear swaps for Final Fantasy XI (Ashita v4) – no Lua required.**
 
-GearMaster is a beginner-friendly, visual equipment management addon
-for **Final Fantasy XI / Ashita v4**. It is designed for players who
-want to manage equipment sets and automatic equipment changes without
-writing Lua scripts.
+By Holyfreaky · Version 2.0.2 · Free and open source (GPL-3.0)
+
+GearMaster is for players who want the precision of LuAshitacast without writing code. Build your sets with clicks, tell GearMaster when to wear them, and it swaps your gear in the right order – precast before the action, midcast right after it.
+
+## Guides
+
+| Language | File |
+|---|---|
+| English | [GUIDE_EN.md](GUIDE_EN.md) |
+| Deutsch | [GUIDE_DE.md](GUIDE_DE.md) |
+| Español | [GUIDE_ES.md](GUIDE_ES.md) |
+| Français | [GUIDE_FR.md](GUIDE_FR.md) |
 
 ## Features
-- Visual equipment browser and item catalog with FFXI item icons
-- Setmaker and Saved Sets editor
-- Action Manager for idle, TP, weaponskills, spells, abilities and buffs
-- Augment display using an embedded augment-definition database
-- Blue-and-gold Royal interface
-- Documentation in English, German, Spanish and French
+
+- **Set Maker** with all 16 slots, item catalog from your inventory and wardrobes, "Import equipped", "Take off" slots, swap order, wrong-slot protection.
+- **Automatic swaps** for Idle, TP, Resting, weaponskills, spells (precast & midcast), job abilities, ranged attacks (preshot & midshot) and items.
+- **Precision mode** like LuAshitacast: gear → action → midcast in a guaranteed packet order.
+- **Late midcast with interim set** – the cast time is measured automatically.
+- **Pets**: idle/TP sets while a pet is out (also per pet), delay gear for all Blood Pacts or Ready moves, gear while the pet performs its move.
+- **Situations**: a sentence builder with 35 conditions – HP/MP/TP, buffs, target, distance, weather (several elements), day, time, moon, pet, party, zone, level sync, your own modes – with live yes/no for every condition.
+- **Buff sets**, **modes** for macros, **TP variants**, **slot locks**, **layered sets**, **lockstyle**.
+- **Smart cast** `/gm cast Cure IV <t>` – steps down a tier if MP, recast or level sync do not allow it.
+- HP/MP-safe swap order, encumbrance detection, automatic backups, debug log.
 
 ## Installation
-1. Download the release ZIP.
-2. Extract the `GearMaster` directory into your Ashita v4 `addons` folder.
-3. Start Ashita and load GearMaster according to the instructions in
-   `README_EN.txt` (or your preferred language guide).
+
+1. Download the release ZIP and extract it.
+2. Copy the `GearMaster` folder to `Ashita\addons\`.
+3. In game: `/addon load gearmaster`, then `/gm`.
+
+When updating, keep your `data` folder – it holds your sets and rules.
+
+## Commands (short)
+
+`/gm` · `/gm help` · `/gm status` · `/gm auto on|off` · `/gm set <set> [seconds]` · `/gm mode <name> [value]` · `/gm tp next` · `/gm lock <slot>` · `/gm lockstyle <set>` · `/gm cast <spell> <target>` · `/gm check` · `/gm log on|off`
+
+The full list with explanations is in the guides.
 
 ## Compatibility
-Primarily tested on a private FFXI server using Ashita v4.
-Other private servers and retail may behave differently.
 
-## Source and license
-`GearMaster.lua` is the human-readable addon source code, included
-alongside its required UI assets. The distributed code is provided
-under **GNU GPL-3.0** due to adaptations of ThornyFFXI/Packer.
-See `LICENSE`, `PACKER_GPL_NOTICE.txt`, and `THIRD_PARTY_NOTICES.txt`.
+Mainly tested on a private server with Ashita v4. Retail and other servers may behave differently. Do not run GearMaster and LuAshitacast at the same time.
 
-**Artwork provenance:** Holyfreaky reports that the Royal UI artwork was
-AI-generated specifically for GearMaster. This is not an independent
-rights clearance; see `THIRD_PARTY_NOTICES.txt`.
+## License and credits
 
-**Unofficial addon:** Not affiliated with or endorsed by Square Enix,
-Final Fantasy XI, or Ashita.
+- GNU GPL-3.0 – see [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt).
+- Augment decoding adapted from [Packer](https://github.com/ThornyFFXI/Packer) by ThornyFFXI (GPL-3.0).
+- Timing behaviour follows [LuAshitacast](https://github.com/ThornyFFXI/LuAshitacast) by ThornyFFXI (MIT).
+- Developed by Holyfreaky with AI assistance (ChatGPT up to 1.5, Claude by Anthropic from 1.6).
 
-## Documentation
-- `README_EN.txt`
-- `README_DE.txt`
-- `README_ES.txt`
-- `README_FR.txt`
-
-Feedback and bug reports are welcome through GitHub Issues.
+GearMaster is an unofficial community addon, not affiliated with or endorsed by Square Enix or the Ashita team. Third-party tools are not officially permitted by the FFXI terms of service – use at your own risk.

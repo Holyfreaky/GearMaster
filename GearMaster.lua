@@ -1,7 +1,7 @@
 addon.name    = 'GearMaster';
 addon.author  = 'Holyfreaky';
-addon.version = '1.0.5';
-addon.desc    = 'In-game equipment set builder for Ashita v4.';
+addon.version = '2.0.2';
+addon.desc    = 'Gear sets and automatic gear swaps for Ashita v4 - no Lua required.';
 addon.link    = 'https://www.ashitaxi.com/';
 
 require('common');
@@ -530,7 +530,8 @@ local function load_overlay_settings()
     if not path then return; end
     local f = io.open(path, 'rb');
     if not f then return; end
-    local raw = f:read('*a'); f:close();
+    local raw = f:read(2097153); f:close();
+    if not raw or #raw > 2097152 then return; end
     local ok, settings = pcall(json.decode, raw);
     if not ok or type(settings) ~= 'table' then return; end
     local o = state.overlaySettings;
@@ -546,6 +547,15 @@ local function load_overlay_settings()
     if settings.equipmentIconMode == 'Slot symbols' or settings.equipmentIconMode == 'FFXI item icons' then
         state.equipmentIconMode = settings.equipmentIconMode;
     end
+    -- v1.6.0: timing options are remembered per character.
+    if type(settings.precision) == 'boolean' then state.precision = settings.precision; end
+    if type(settings.autoOrder) == 'boolean' then state.autoOrder = settings.autoOrder; end
+    if type(settings.midLead) == 'number' and settings.midLead == settings.midLead then
+        state.midLead = math.max(0.3, math.min(2.5, settings.midLead));
+    end
+    if settings.equipBatch == true or settings.equipBatch == false or settings.equipBatch == 'all' then
+        state.equipBatch = settings.equipBatch;
+    end
 end
 
 local function save_overlay_settings()
@@ -554,6 +564,8 @@ local function save_overlay_settings()
         x = settings.x, y = settings.y, size = settings.size,
         color = settings.color, visible = state.overlayVisible,
         equipmentIconMode = state.equipmentIconMode,
+        precision = state.precision ~= false, equipBatch = state.equipBatch,
+        autoOrder = state.autoOrder ~= false, midLead = state.midLead or 0.8,
     });
     if not ok or type(payload) ~= 'string' then
         state.status = 'Could not encode overlay settings.'; return false;
@@ -683,40 +695,217 @@ end
 
 -- File safety: verify JSON before replacing data, and retain multiple backups.
 local function read_file(path)
-    local f = io.open(path, 'rb');
-    if not f then return nil; end
-    local content = f:read('*a'); f:close();
+    local f, _, errno = io.open(path, 'rb');
+    if not f then
+        if errno == 2 then return nil; end
+        return nil, 'Cannot open file';
+    end
+    local content, err = f:read(2097153);
+    local closed = f:close();
+    if err or not closed then return nil, 'Cannot read file'; end
+    if not content then return ''; end
+    if #content > 2097152 then return nil, 'File exceeds 2 MB'; end
     return content;
 end
 
-local function write_file(path, content)
-    local f = io.open(path, 'wb');
-    if not f then return false; end
-    local ok = f:write(content);
-    local closed = f:close();
-    return ok ~= nil and closed ~= nil;
+-- Bound recursion before the recursive JSON decoder sees untrusted data.
+local function decode_profile(raw)
+    if type(raw) ~= 'string' or #raw > 2097152 then return false; end
+    local depth, quoted, escaped = 0, false, false;
+    for i = 1, #raw do
+        local c = raw:sub(i, i);
+        if quoted then
+            if escaped then escaped = false;
+            elseif c == '\\' then escaped = true;
+            elseif c == '"' then quoted = false; end
+        elseif c == '"' then quoted = true;
+        elseif c == '[' or c == '{' then
+            depth = depth + 1;
+            if depth > 12 then return false; end
+        elseif c == ']' or c == '}' then
+            depth = depth - 1;
+            if depth < 0 then return false; end
+        end
+    end
+    if quoted or depth ~= 0 then return false; end
+    return pcall(json.decode, raw);
 end
 
+-- Publish a verified sibling file without deleting the original first.
+local function publish_file(temp, path, replace)
+    if not replace then return os.rename(temp, path); end
+    local ok, moved = pcall(function()
+        local ffi = require('ffi');
+        pcall(ffi.cdef, 'int __stdcall MoveFileExA(const char *, const char *, unsigned long);');
+        return ffi.C.MoveFileExA(temp, path, 1) ~= 0;
+    end);
+    return ok and moved;
+end
+
+-- Reserve a unique sibling so simultaneous writers never share staging files.
+local function stage_file(path, content)
+    local ok, temp = pcall(function()
+        local ffi = require('ffi');
+        pcall(ffi.cdef, 'unsigned int __stdcall GetTempFileNameA(const char *, const char *, unsigned int, char *);');
+        local name = ffi.new('char[260]');
+        local dir = path:match('^(.*)[/\\]');
+        if not dir or #dir > 245 or ffi.C.GetTempFileNameA(dir, 'gmr', 0, name) == 0 then return nil; end
+        return ffi.string(name);
+    end);
+    if not ok or not temp then return nil; end
+    local f = io.open(temp, 'wb');
+    if not f then os.remove(temp); return nil; end
+    local wrote = f:write(content);
+    local closed = f:close();
+    if not wrote or not closed or read_file(temp) ~= content then os.remove(temp); return nil; end
+    return temp;
+end
+
+local function write_file(path, content, createOnly)
+    local temp = stage_file(path, content);
+    if not temp then return false; end
+    if publish_file(temp, path, not createOnly) then return true; end
+    os.remove(temp);
+    return false;
+end
+
+-- Validate persisted input before any profile state is replaced.
+-- Limits are intentionally generous for legitimate character profiles.
+local function gm_valid_string(value, limit)
+    return type(value) == 'string' and #value <= limit;
+end
+local function gm_valid_int(value, min, max)
+    return type(value) == 'number' and value == math.floor(value) and value >= min and value <= max;
+end
+local function gm_count_bounded(t, limit)
+    if type(t) ~= 'table' then return false; end
+    local n = 0;
+    for _ in pairs(t) do n = n + 1; if n > limit then return false; end end
+    return true;
+end
+local function gm_valid_tree(value, depth, budget)
+    if depth > 12 then return false; end
+    if type(value) ~= 'table' then
+        return type(value) == 'nil' or type(value) == 'boolean'
+            or (type(value) == 'number' and value == value and value ~= math.huge and value ~= -math.huge)
+            or gm_valid_string(value, 4096);
+    end
+    for k, v in pairs(value) do
+        budget.n = budget.n + 1;
+        if budget.n > 20000 or not (type(k) == 'number' or gm_valid_string(k, 128))
+            or not gm_valid_tree(v, depth + 1, budget) then return false; end
+    end
+    return true;
+end
 local function validate_data(raw)
     if type(raw) ~= 'string' or raw == '' then return nil, 'Empty data'; end
-    local ok, decoded = pcall(json.decode, raw);
+    if #raw > 2097152 then return nil, 'File exceeds 2 MB'; end
+    local ok, decoded = decode_profile(raw);
     if not ok or type(decoded) ~= 'table' then return nil, 'Invalid JSON'; end
+    if not gm_valid_tree(decoded, 0, { n = 0 }) then return nil, 'Data limits exceeded or invalid value'; end
     local sets, actions, defaults;
     if decoded.sets ~= nil then
         sets = decoded.sets; actions = decoded.actions or {}; defaults = decoded.defaults or {};
     else
         sets = decoded; actions = {}; defaults = {};
     end
-    if type(sets) ~= 'table' or type(actions) ~= 'table' or type(defaults) ~= 'table' then
-        return nil, 'Invalid data structure';
+    local buffs = decoded.buffRules or {};
+    if not gm_count_bounded(sets, 1000) or not gm_count_bounded(actions, 2000)
+        or not gm_count_bounded(defaults, 100) or not gm_count_bounded(buffs, 2000) then
+        return nil, 'Invalid data structure or too many entries';
     end
+    local slots = { Main=true, Sub=true, Range=true, Ammo=true, Head=true, Neck=true,
+        Ear1=true, Ear2=true, Body=true, Hands=true, Ring1=true, Ring2=true,
+        Back=true, Waist=true, Legs=true, Feet=true };
     for name, set in pairs(sets) do
-        if type(name) ~= 'string' or type(set) ~= 'table' then
-            return nil, 'Invalid set entry';
+        if not gm_valid_string(name, 128) or type(set) ~= 'table' then return nil, 'Invalid set entry'; end
+        for slot, item in pairs(set) do
+            if slot == '_job' or slot == '_category' or slot == '_base' then
+                if not gm_valid_string(item, 128) then return nil, 'Invalid set metadata'; end
+            elseif not slots[slot] or type(item) ~= 'table' then
+                return nil, 'Invalid equipment slot';
+            else
+                if not gm_valid_int(item.id, 1, 65535) then return nil, 'Invalid item ID'; end
+                if item.index ~= nil and not gm_valid_int(item.index, 0, 255) then return nil, 'Invalid item index'; end
+                if item.containerId ~= nil and not gm_valid_int(item.containerId, 0, 255) then return nil, 'Invalid container ID'; end
+                if item.name ~= nil and not gm_valid_string(item.name, 256) then return nil, 'Invalid item name'; end
+                if item.container ~= nil and not gm_valid_string(item.container, 128) then return nil, 'Invalid container name'; end
+                if item.extraHex ~= nil and (not gm_valid_string(item.extraHex, 256)
+                    or #item.extraHex % 2 ~= 0 or item.extraHex:find('[^%x]')) then
+                    return nil, 'Invalid augment hex';
+                end
+            end
         end
     end
-    if decoded.buffRules ~= nil and type(decoded.buffRules) ~= 'table' then return nil, 'Invalid buff rules'; end
-    return { sets = sets, actions = actions, defaults = defaults, buffRules = decoded.buffRules or {} };
+    for _, rule in pairs(actions) do
+        if type(rule) ~= 'table' or not gm_valid_string(rule.actionType, 64)
+            or not gm_valid_string(rule.name, 256) or not gm_valid_string(rule.set, 128)
+            or (rule.enabled ~= nil and type(rule.enabled) ~= 'boolean')
+            or (rule.job ~= nil and not gm_valid_string(rule.job, 32))
+            or (rule.phase ~= nil and not gm_valid_string(rule.phase, 32))
+            or (rule.scope ~= nil and not gm_valid_string(rule.scope, 32)) then
+            return nil, 'Invalid action rule';
+        end
+    end
+    for _, rule in pairs(buffs) do
+        if type(rule) ~= 'table' or not gm_valid_int(rule.buffId, 1, 65535)
+            or not gm_valid_string(rule.set, 128)
+            or (rule.enabled ~= nil and type(rule.enabled) ~= 'boolean')
+            or (rule.job ~= nil and not gm_valid_string(rule.job, 32))
+            or (rule.priority ~= nil and (type(rule.priority) ~= 'number' or rule.priority ~= rule.priority)) then
+            return nil, 'Invalid buff rule';
+        end
+    end
+    for job, cfg in pairs(defaults) do
+        if not gm_valid_string(job, 32) or type(cfg) ~= 'table' then return nil, 'Invalid defaults'; end
+        for _, key in ipairs({ 'Idle', 'Engaged', 'Resting' }) do
+            if cfg[key] ~= nil and not gm_valid_string(cfg[key], 128) then return nil, 'Invalid default set'; end
+        end
+        if cfg.TPVariants ~= nil and type(cfg.TPVariants) ~= 'table' then return nil, 'Invalid TP variants'; end
+        for _, key in ipairs({ 'PetIdle', 'PetEngaged' }) do
+            if cfg[key] ~= nil and not gm_valid_string(cfg[key], 128) then return nil, 'Invalid pet default set'; end
+        end
+        if cfg.PetIdleBy ~= nil then
+            if type(cfg.PetIdleBy) ~= 'table' or not gm_count_bounded(cfg.PetIdleBy, 40) then return nil, 'Invalid pet idle sets'; end
+            for k, v in pairs(cfg.PetIdleBy) do
+                if not gm_valid_string(k, 64) or not gm_valid_string(v, 128) then return nil, 'Invalid pet idle set'; end
+            end
+        end
+        if cfg.Modes ~= nil then
+            if type(cfg.Modes) ~= 'table' or not gm_count_bounded(cfg.Modes, 20) then return nil, 'Invalid modes'; end
+            for _, m in pairs(cfg.Modes) do
+                if type(m) ~= 'table' or not gm_valid_string(m.name, 24) or not m.name:match('^[%w_%-]+$')
+                    or type(m.values) ~= 'table' or #m.values < 1 or not gm_count_bounded(m.values, 12) then
+                    return nil, 'Invalid mode';
+                end
+                for _, v in pairs(m.values) do
+                    if not gm_valid_string(v, 32) then return nil, 'Invalid mode value'; end
+                end
+            end
+        end
+        if cfg.Situations ~= nil then
+            if type(cfg.Situations) ~= 'table' or not gm_count_bounded(cfg.Situations, 300) then
+                return nil, 'Invalid situations';
+            end
+            for _, r in pairs(cfg.Situations) do
+                if type(r) ~= 'table' or not gm_valid_string(r.trigger, 32) or not gm_valid_string(r.set, 128)
+                    or (r.name ~= nil and not gm_valid_string(r.name, 128))
+                    or (r.enabled ~= nil and type(r.enabled) ~= 'boolean')
+                    or (r.priority ~= nil and (type(r.priority) ~= 'number' or r.priority ~= r.priority))
+                    or (r.cond ~= nil and type(r.cond) ~= 'table') then
+                    return nil, 'Invalid situation rule';
+                end
+                if r.cond then
+                    for k, v in pairs(r.cond) do
+                        if type(k) ~= 'string' or not ((type(v) == 'string' and #v <= 64) or (type(v) == 'number' and v == v)) then
+                            return nil, 'Invalid situation condition';
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return { sets = sets, actions = actions, defaults = defaults, buffRules = buffs };
 end
 
 local function count_sets(sets)
@@ -725,40 +914,54 @@ local function count_sets(sets)
     return n;
 end
 
-local function copy_verified(source, target)
-    local raw = read_file(source);
-    if not raw or not validate_data(raw) then return false; end
-    return write_file(target, raw) and read_file(target) == raw;
-end
-
--- .bak is the most recent prior version; .bak2 .. .bak5 are older.
+-- Make a verified backup BEFORE committing the new profile. Windows rename
+-- does not overwrite existing archives. Never discard damaged generations.
 local function rotate_backups(path)
-    for i = 5, 2, -1 do
-        local from = path .. (i == 2 and '.bak' or ('.bak' .. tostring(i - 1)));
-        local to = path .. '.bak' .. tostring(i);
-        if read_file(from) then
-            if not copy_verified(from, to) then return false; end
+    local current = read_file(path);
+    if not current or not validate_data(current) then return false; end
+    local files, history = {}, {};
+    for i = 1, 5 do
+        local file = path .. (i == 1 and '.bak' or '.bak' .. i);
+        files[i] = file;
+        local data, err = read_file(file);
+        if err then return false; end
+        if data then
+            if validate_data(data) then
+                history[#history + 1] = data;
+            else
+                local moved = false;
+                for n = 1, 100 do
+                    if os.rename(file, file .. '.invalid.' .. n) then moved = true; break; end
+                end
+                if not moved then return false; end
+                state.backupNotice = 'Damaged backup preserved as .invalid.N in the character folder.';
+            end
         end
     end
-    return copy_verified(path, path .. '.bak');
-end
-
--- Rotate from the verified pre-save snapshot, not the newly saved file.
-local function rotate_backups_from_pending(path, pending)
-    local raw = read_file(pending);
-    if not raw or not validate_data(raw) then return false; end
-    for i = 5, 2, -1 do
-        local from = path .. (i == 2 and '.bak' or ('.bak' .. tostring(i - 1)));
-        local to = path .. '.bak' .. tostring(i);
-        if read_file(from) and not copy_verified(from, to) then return false; end
+    -- A failed final replacement can leave a complete backup. Retry without
+    -- aging the history a second time.
+    if history[1] ~= current then table.insert(history, 1, current); end
+    for i = math.min(5, #history), 1, -1 do
+        local before, err = read_file(files[i]);
+        if err then return false; end
+        if before ~= history[i] and not write_file(files[i], history[i], before == nil) then return false; end
+        if read_file(files[i]) ~= history[i] then return false; end
     end
-    return copy_verified(pending, path .. '.bak');
+    return true;
 end
 
+local loaded_profile;
 local function load_sets()
+    loaded_profile = nil;
+    state.backupNotice = nil;
     if not gm_character then return; end
     if not gm_prepare_profile() then state.saveBlocked = true; return; end
-    local raw = read_file(data_path());
+    local raw, problem = read_file(data_path());
+    if problem then
+        state.dataLoaded, state.saveBlocked = true, true;
+        state.status = 'Saving blocked: sets.json - ' .. problem;
+        return;
+    end
     if raw == nil then
         state.dataLoaded = true;
         return;
@@ -772,6 +975,7 @@ local function load_sets()
         state.status = 'ERROR: sets.json invalid (' .. tostring(err) .. '). Restore backup.';
         return;
     end
+    loaded_profile = raw;
     state.sets = decoded.sets;
     state.actions = decoded.actions;
     state.defaults = decoded.defaults;
@@ -796,49 +1000,38 @@ local function save_sets()
         state.status = 'Saving blocked: generated JSON is invalid.';
         return false;
     end
-    local previous = read_file(path);
-    if previous ~= nil and not validate_data(previous) then
+    local previous, problem = read_file(path);
+    if problem or previous ~= loaded_profile or (previous and not validate_data(previous)) then
         state.saveBlocked = true;
         state.status = 'Saving blocked: on-disk sets.json changed or is corrupt.';
         return false;
     end
     -- Stage and verify new data BEFORE touching backup history.
-    local temp = path .. '.tmp';
-    if not write_file(temp, payload) or read_file(temp) ~= payload then
+    local temp = stage_file(path, payload);
+    if not temp then
         state.status = 'Temporary file verification failed; save cancelled.';
         return false;
     end
-    -- Preserve the previous version independently until rotation completes.
-    local pending = path .. '.bak.pending';
-    if previous ~= nil and read_file(pending) ~= nil then
-        state.status = 'Unresolved sets.json.bak.pending exists; recover or archive it before saving.';
+    -- Old .bak.pending files remain available for explicit recovery.
+    -- No new save depends on that filename.
+    if previous ~= nil and not rotate_backups(path) then
+        os.remove(temp);
+        state.status = 'Backup failed. Check backup files and folder permissions. Profile unchanged.';
         return false;
     end
-    if previous ~= nil and (not write_file(pending, previous) or read_file(pending) ~= previous) then
-        state.status = 'Could not stage previous version; save cancelled.';
+    local check, err = read_file(path);
+    if err or check ~= previous or not gm_has_live_character() or gm_detect_character() ~= gm_character then
+        os.remove(temp);
+        state.status = 'Save cancelled: profile or character changed.';
         return false;
     end
-    -- Windows cannot rename over an existing file.
-    if previous ~= nil and not os.remove(path) then
-        state.status = 'Could not replace sets.json; original preserved.';
+    if not publish_file(temp, path, previous ~= nil) then
+        os.remove(temp);
+        state.status = 'Save failed; original profile retained.';
         return false;
     end
-    if not os.rename(temp, path) then
-        local recovered = previous == nil or (write_file(path, previous) and read_file(path) == previous);
-        state.status = recovered and 'Save failed; original sets.json recovered. Changes remain unsaved.'
-            or 'CRITICAL: save failed and original recovery failed; check sets.json.bak and sets.json.tmp.';
-        return false;
-    end
-    if previous ~= nil then
-        -- Rotation only begins after the new sets.json is safely in place.
-        -- Keep .bak.pending if rotation fails, for manual recovery.
-        if not rotate_backups_from_pending(path, pending) then
-            state.status = 'Sets saved, but backup rotation failed; keep sets.json.bak.pending.';
-            return false;
-        end
-        os.remove(pending);
-    end
-    state.status = 'Saved ' .. count_sets(state.sets) .. ' sets. Previous versions: .bak to .bak5.';
+    loaded_profile = payload;
+    state.status = 'Saved ' .. count_sets(state.sets) .. ' sets.';
     return true;
 end
 
@@ -862,28 +1055,49 @@ local function restore_backup(suffix)
         state.status = 'Restore cancelled: selected backup missing or invalid.';
         return false;
     end
-    local original = read_file(path);
-    if original ~= nil then
+    local original, problem = read_file(path);
+    if problem then
+        state.status = 'Restore blocked: preserve the unreadable file manually first.';
+        return false;
+    end
+    -- Never overwrite the selected emergency copy before committing it.
+    if original ~= nil and suffix == '.pre-restore' then
+        if not write_file(path .. '.before-emergency-restore', original) then
+            state.status = 'Restore cancelled: cannot preserve current profile.';
+            return false;
+        end
+    elseif original ~= nil then
         -- Emergency copy is not part of the rotating history.
         if not write_file(path .. '.pre-restore', original) then
             state.status = 'Restore blocked: could not save pre-restore copy.';
             return false;
         end
     end
-    local temp = path .. '.restore.tmp';
-    if not write_file(temp, raw) or read_file(temp) ~= raw then
+    local temp = stage_file(path, raw);
+    if not temp then
         state.status = 'Restore blocked: temporary file verification failed.';
         return false;
     end
-    if original ~= nil and not os.remove(path) then
-        state.status = 'Restore blocked: cannot replace current file.';
+    local check, err = read_file(path);
+    if err or check ~= original or not gm_has_live_character() or gm_detect_character() ~= gm_character then
+        os.remove(temp);
+        state.status = 'Restore cancelled: profile or character changed.';
         return false;
     end
-    if not os.rename(temp, path) then
-        local recovered = original == nil or (write_file(path, original) and read_file(path) == original);
-        state.status = recovered and 'Restore failed; original sets.json recovered.'
-            or 'CRITICAL: restore failed; check sets.json.pre-restore and sets.json.restore.tmp.';
+    if not publish_file(temp, path, original ~= nil) then
+        os.remove(temp);
+        state.status = 'Restore failed; current profile retained.';
         return false;
+    end
+    loaded_profile = raw;
+    if suffix == '.bak.pending' and read_file(path) == raw and read_file(path .. suffix) == raw then
+        local archived = false;
+        for i = 1, 100 do
+            if os.rename(path .. suffix, path .. suffix .. '.recovered.' .. i) then
+                archived = true; break;
+            end
+        end
+        if not archived then state.backupNotice = 'Restored. Old .bak.pending retained as an extra copy.'; end
     end
     state.sets, state.actions, state.defaults, state.buffRules = decoded.sets, decoded.actions, decoded.defaults, decoded.buffRules or {};
     state.libraryDraft, state.libraryDraftName, state.libraryEditSlot = nil, nil, nil;
@@ -895,6 +1109,7 @@ local function restore_backup(suffix)
     state.pendingDelete = nil;
     state.pendingAction = nil;
     state.lastDefault = nil;
+    state.gearReport, state.timeoutNote, state.slotIntent, state.castSummary = nil, nil, nil, nil;
     state.status = 'Restored ' .. count_sets(state.sets) .. ' sets from ' .. suffix .. '.';
     return true;
 end
@@ -972,7 +1187,7 @@ local function draw_backup_manager()
         if raw and validate_data(raw) and rotate_backups(path) then
             state.status = 'Manual backup created.';
         else
-            state.status = 'Backup not created: no valid saved file found.';
+            state.status = 'Backup failed. Check the profile, backup files and permissions.';
         end
     end
     imgui.TextWrapped('Emergency copy: data\\<character>\\sets.json.pre-restore. Keep an external backup too.');
@@ -2153,10 +2368,16 @@ local function save_spell_pair()
     end
     for _, pair in ipairs({ { 'Precast', precast }, { 'Midcast', midcast } }) do
         if pair[2] ~= '' then
-            state.actions[#state.actions + 1] = {
+            local rule = {
                 name = name, actionType = 'Spell', phase = pair[1],
                 scope = scope, set = pair[2], job = job, enabled = true,
             };
+            -- v1.8.0: late midcast and interim set.
+            if pair[1] == 'Midcast' and state.spellMidLate and state.spellMidLate[1] then
+                rule.late = true;
+                if state.spellInterim and state.spellInterim ~= '' and state.sets[state.spellInterim] then rule.interim = state.spellInterim; end
+            end
+            state.actions[#state.actions + 1] = rule;
         end
     end
     if not save_sets() then state.actions = oldActions; return; end
@@ -2187,33 +2408,47 @@ end
 -- item has no augments: only equip such a legacy entry when the ID is unique.
 -- Raw Extra matching is deliberately strict; custom server formats are stored
 -- verbatim and cannot safely be decoded or normalized without server evidence.
-local function gm_find_saved_item(saved, claimed)
+local function gm_find_saved_item(saved, claimed, scan)
     local wanted_id = tonumber(saved.id);
     if not wanted_id then return nil, nil; end
     local wanted_hex = type(saved.extraHex) == 'string'
         and saved.extraHex:gsub('%s+', ''):upper() or nil;
     if wanted_hex == '' then wanted_hex = nil; end
 
-    local matches = {};
-    local function consider(bag, idx)
-        local key = bag * 256 + idx;
-        if claimed[key] then return; end
-        local ok, item = pcall(function() return inventory:GetContainerItem(bag, idx); end);
-        if not ok or not item or item.Id ~= wanted_id or (item.Count or 0) <= 0 then return; end
-        if wanted_hex then
-            local actual = gm_extra_hex(item);
-            if not actual or actual:gsub('%s+', ''):upper() ~= wanted_hex then return; end
+    -- One fresh inventory index per transition, never retained across frames.
+    if not scan.ready then
+        scan.ready = true;
+        scan.builtAt = os.clock();
+        for _, container in ipairs(containers) do
+            local bag = container.id;
+            local ok, maximum = pcall(function() return inventory:GetContainerCountMax(bag); end);
+            if ok and type(maximum) == 'number' then
+                for pos = 0, maximum do
+                    local good, id = pcall(function()
+                        local item = inventory:GetContainerItem(bag, pos);
+                        if item and (item.Count or 0) > 0 then return tonumber(item.Id); end
+                    end);
+                    if not good then scan.error = true;
+                    elseif id and id > 0 and id < 65535 then
+                        scan[id] = scan[id] or {};
+                        table.insert(scan[id], {bag, pos});
+                    end
+                end
+            elseif not ok then scan.error = true; end
         end
-        matches[#matches + 1] = { bag, idx };
     end
-    -- Always scan live inventory, including Wardrobe 8; never trust a stale
-    -- catalog snapshot or the container/slot persisted in sets.json.
-    for _, container in ipairs(containers) do
-        local ok, maximum = pcall(function() return inventory:GetContainerCountMax(container.id); end);
-        if ok and type(maximum) == 'number' then
-            for position = 0, maximum do
-                consider(container.id, position);
+    local matches, seenId, scanError = {}, false, scan.error;
+    for _, pair in ipairs(scan[wanted_id] or {}) do
+        if not claimed[pair[1] * 256 + pair[2]] then
+            seenId = true;
+            local match = true;
+            if wanted_hex then
+                local ok, extra = pcall(function()
+                    return gm_extra_hex(inventory:GetContainerItem(pair[1], pair[2]));
+                end);
+                match = ok and extra and extra:gsub('%s+', ''):upper() == wanted_hex;
             end
+            if match then matches[#matches+1] = pair; end
         end
     end
     if #matches == 1 then return matches[1][1], matches[1][2]; end
@@ -2228,10 +2463,439 @@ local function gm_find_saved_item(saved, claimed)
         end
         return matches[1][1], matches[1][2];
     end
-    return nil, nil;
+    local reason = #matches > 1 and 'ambiguous' or (seenId and 'augment mismatch'
+        or (scanError and 'scan incomplete' or 'not found'));
+    return nil, nil, reason;
 end
 
-local function equip_named_set(name)
+-- v1.1.0 reliability helpers. Everything lives on `state` on purpose: the main
+-- chunk is close to Lua's limit of 200 local variables.
+state.timeouts = {
+    precastStart  = 6,   -- seconds to wait for "casting started" (0x28 cat 8)
+    abilityDone   = 5,   -- seconds to wait for a WS / JA / pet ability packet
+    midcastMin    = 12,  -- lower bound of the cast window
+    midcastMax    = 30,  -- upper bound of the cast window
+    midcastFallback = 20 -- used if the spell resource has no cast time
+};
+
+-- Optional diagnostics: /gm log on|off|clear  ->  data\<char>\debug.log
+function state.log(text)
+    if not state.logEnabled then return; end
+    pcall(function()
+        local dir = gm_profile_dir();
+        if not dir then return; end
+        local path = dir .. 'debug.log';
+        local f = io.open(path, 'a');
+        if not f then return; end
+        if (f:seek('end') or 0) > 1048576 then
+            f:close();
+            f = io.open(path, 'w');
+            if not f then return; end
+        end
+        f:write(('%s  %9.3f  %s\n'):format(os.date('%H:%M:%S'), os.clock(), tostring(text)));
+        f:close();
+    end);
+end
+
+-- Little-endian bit reader for FFXI packets (bit 0 = least significant bit of byte 0).
+function state.bitsLE(data, offset, count)
+    local value = 0;
+    for k = 0, count - 1 do
+        local bit = offset + k;
+        local byte = data:byte(math.floor(bit / 8) + 1);
+        if not byte then return nil; end
+        if math.floor(byte / 2 ^ (bit % 8)) % 2 == 1 then value = value + 2 ^ k; end
+    end
+    return math.floor(value);
+end
+
+-- Time window for a spell after its cast started: the spell's cast time + margin,
+-- clamped. Interrupts are detected separately, so this is only a safety net.
+function state.castWindow(p)
+    local t = state.timeouts;
+    local seconds;
+    pcall(function()
+        local res = p.spellId and resources:GetSpellById(p.spellId) or nil;
+        local ct = res and tonumber(res.CastTime);
+        if ct and ct > 0 then seconds = ct / 4; end
+    end);
+    if not seconds then return t.midcastFallback; end
+    return math.min(t.midcastMax, math.max(t.midcastMin, seconds + 5));
+end
+
+-- Inventory index cache. It is rebuilt lazily after inventory packets; the
+-- "dirty" time lies slightly in the future so an index built before the client
+-- has processed the packet is never trusted.
+function state.invIndex()
+    local c = state.invCache;
+    if c and c.ready and not c.error and (c.builtAt or 0) > (state.invDirtyAt or 0) then
+        return c;
+    end
+    c = {};
+    state.invCache = c;
+    return c;
+end
+
+function state.invDirty(delay)
+    state.invDirtyAt = os.clock() + (delay or 0.15);
+end
+
+-- Zone transitions: drop everything in flight and pause automatic swaps until
+-- the new zone's inventory and entity data are usable.
+function state.zoneEvent(zoneOut)
+    local now = os.clock();
+    state.log((zoneOut and 'ZONE OUT' or 'ZONE IN') .. (state.pendingAction and ' (pending action cleared)' or ''));
+    state.pendingAction, state.gearReport, state.slotIntent = nil, nil, nil;
+    state.lastDefault, state.castSummary, state.petAction = nil, nil, nil;
+    state.zoning = true;
+    if zoneOut then state.weather = nil; end
+    state.zoneResume = now + (zoneOut and 60 or 3.0);
+    state.invDirty(zoneOut and 60 or 3.0);
+end
+
+-- Remember outstanding intent even when the previous item is still visible.
+-- A newly requested phase supersedes the older one for that slot.
+-- BEGIN-EQUIP
+-- The item must still be where we found it (same ID, same raw augment bytes).
+function state.slotCheck(target)
+    local ok, result = pcall(function()
+        local item = inventory:GetContainerItem(target.bag, target.idx);
+        if not item or tonumber(item.Id) ~= target.id or (item.Count or 0) <= 0 then return false; end
+        if target.hex and (gm_extra_hex(item) or ''):gsub('%s+', ''):upper() ~= target.hex then return false; end
+        return true;
+    end);
+    return ok and result == true;
+end
+
+function state.markSent(target, now)
+    target.sentAt = now;
+    state.slotIntent = state.slotIntent or {};
+    state.slotIntent[target.slot] = { index = target.empty and 0 or (target.bag * 256 + target.idx), sent = now };
+end
+
+-- One slot, packet 0x50 (also used for the single retry).
+function state.requestSlot(target, now)
+    if target.empty then
+        -- v1.7.0: "take off" entry of a set.
+        if not state.requestUnequip(target.slot, target.bag or 0) then return false; end
+        state.markSent(target, now);
+        return true;
+    end
+    if not state.slotCheck(target) then return false; end
+    local ok, result = pcall(function()
+        return AshitaCore:GetPacketManager():AddOutgoingPacket(0x50,
+            { 0, 0, 0, 0, target.idx, target.slot, target.bag, 0 }) ~= false;
+    end);
+    if not ok or not result then return false; end
+    state.markSent(target, now);
+    return true;
+end
+
+-- v1.6.0: empty a slot (0x50 with item index 0). Used to free an item that is
+-- worn in another slot before it is moved (e.g. a ring from Ring1 to Ring2).
+function state.requestUnequip(slot, bag)
+    local ok, result = pcall(function()
+        return AshitaCore:GetPacketManager():AddOutgoingPacket(0x50, { 0, 0, 0, 0, 0, slot, bag, 0 }) ~= false;
+    end);
+    return ok and result == true;
+end
+
+-- Several slots in ONE packet (0x51 "equipset": count at byte 5, then 4 bytes per
+-- entry: index, slot, container, pad). Same layout LuAshitacast uses. If the
+-- packet cannot be sent, every slot falls back to its own 0x50 packet.
+-- Returns sent, failed, style.
+function state.requestBatch(targets, now)
+    local valid, sent, failed = {}, {}, {};
+    for _, target in ipairs(targets) do
+        if target.empty or state.slotCheck(target) then valid[#valid + 1] = target; else failed[#failed + 1] = target; end
+    end
+    if #valid == 0 then return sent, failed, 'none'; end
+    local packet = {};
+    for i = 1, 72 do packet[i] = 0; end
+    packet[5] = #valid;
+    for k, target in ipairs(valid) do
+        local offset = 4 + k * 4 + 1;
+        packet[offset], packet[offset + 1], packet[offset + 2] = target.empty and 0 or target.idx, target.slot, target.bag or 0;
+    end
+    local ok, result = pcall(function()
+        return AshitaCore:GetPacketManager():AddOutgoingPacket(0x51, packet) ~= false;
+    end);
+    if ok and result then
+        for _, target in ipairs(valid) do state.markSent(target, now); sent[#sent + 1] = target; end
+        return sent, failed, 'set';
+    end
+    for _, target in ipairs(valid) do
+        if state.requestSlot(target, now) then sent[#sent + 1] = target; else failed[#failed + 1] = target; end
+    end
+    return sent, failed, 'single (set packet failed)';
+end
+-- END-EQUIP
+
+function state.recordPhase(phase)
+    local r = state.gearReport;
+    if not r or r.source ~= phase then return; end
+    r.nextCheck = 0;
+    state.checkGear(os.clock(), true);
+    local msg = ('%s %d/%d'):format(r.name, r.confirmed, #r.targets);
+    if #r.issues > 0 then msg = msg .. ' - ' .. table.concat(r.issues, '; '); end
+    state.castSummary = state.castSummary or {};
+    state.castSummary[phase] = msg;
+end
+
+-- Keep requests separate from client-confirmed equipment. Never infer success
+-- from the combat state, a saved set name or a queued change.
+function state.checkGear(now, snapshot)
+    local r = state.gearReport;
+    if not r or now < r.nextCheck then return; end
+    local pending = state.pendingAction;
+    local casting = pending and pending.kind == 'Spell' and pending.phase == r.source;
+    local short = casting or now - r.started < 1.5;
+    r.nextCheck = now + (short and 0.016 or 0.25);
+    if r.job ~= current_job() or state.sets[r.name] ~= r.set then
+        state.gearReport = nil;
+        state.lastDefault = nil;
+        return;
+    end
+    local confirmed, issues = 0, {};
+    for _, target in ipairs(r.targets) do
+        local reason = target.reason;
+        if not reason then
+            local ok, result = pcall(function()
+                local eq = inventory:GetEquippedItem(target.slot);
+                local index = eq and tonumber(eq.Index);
+                if target.empty then
+                    if not index or index == 0 then return nil; end
+                    return 'still equipped';
+                end
+                if not index or index == 0 then return 'empty'; end
+                local actual = inventory:GetContainerItem(math.floor(index / 256) % 256, index % 256);
+                if not actual or not actual.Id then return 'unreadable'; end
+                if tonumber(actual.Id) ~= target.id then return 'different item'; end
+                if target.hex then
+                    local extra = gm_extra_hex(actual);
+                    if not extra or extra:gsub('%s+', ''):upper() ~= target.hex then return 'different augment'; end
+                end
+                return nil;
+            end);
+            if not ok then reason = 'read failed'; else reason = result; end
+            -- v1.7.0: a slot that is changed back (e.g. precast -> midcast in the same
+            -- moment) still shows the final item until the server answers. Do not
+            -- report it as confirmed before that answer can have arrived.
+            if not reason and target.reversing and target.sentAt and now - target.sentAt < 0.3 then
+                reason = 'waiting for server';
+            end
+        end
+        -- A single targeted retry is allowed for a late/wrong response.
+        -- Never repeat ambiguous lookups or revive an old phase.
+        local due = target.sentAt and now - target.sentAt >= 0.55;
+        if not snapshot and reason and not target.reason and not target.retried
+            and (reason == 'different item' or reason == 'different augment' or reason == 'empty')
+            and state.autoEquip and casting and pending.job == r.job and pending.deadline > now
+            and (r.source == 'Midcast' or pending.prepared or pending.hold)
+            and now - r.started < 1.20 and (due or (not target.sentAt and now - r.started >= 0.08))
+            and gm_character and gm_detect_character() == gm_character then
+            target.retried = true;
+            if state.requestSlot(target, now) then
+                r.retries = r.retries + 1;
+            else
+                target.reason, reason = 'retry cancelled: inventory changed or unavailable', 'retry cancelled';
+            end
+        end
+        if not reason and state.slotIntent then
+            local intent = state.slotIntent[target.slot];
+            if intent and intent.index == (target.empty and 0 or (target.bag * 256 + target.idx)) then
+                state.slotIntent[target.slot] = nil;
+            end
+        end
+        if reason then
+            issues[#issues + 1] = target.label .. ' - ' .. reason;
+        else
+            confirmed = confirmed + 1;
+        end
+    end
+    r.issues, r.confirmed = issues, confirmed;
+    if #r.targets == 0 then r.phase = 'empty set';
+    elseif #issues == 0 then
+        if not r.wasVerified then
+            state.log(('VERIFIED %s [%s] %d/%d after %.0f ms'):format(r.name, r.source, confirmed, #r.targets, 1000 * (now - r.started)));
+        end
+        r.phase = 'verified'; r.wasVerified = true;
+    elseif not r.wasVerified and now < r.started + 1.5 and r.unresolved == 0 then r.phase = 'checking';
+    else
+        if r.phase ~= 'partial' then
+            state.log(('PARTIAL %s [%s] %d/%d confirmed: %s'):format(r.name, r.source, confirmed, #r.targets, table.concat(issues, '; ')));
+        end
+        r.phase = 'partial';
+    end
+end
+
+function state.gearLabel()
+    local r = state.gearReport;
+    if not r then return state.autoEquip and 'unverified' or 'Auto OFF / unverified'; end
+    local tag = state.autoEquip and r.source or 'Auto OFF';
+    if r.phase == 'verified' then return r.name .. ' [' .. tag .. ']'; end
+    return ('Target %s [%s / %s %d/%d]'):format(r.name, tag, r.phase, r.confirmed, #r.targets);
+end
+
+function state.gearDetails()
+    local r = state.gearReport;
+    if state.timeoutNote then imgui.TextWrapped(state.timeoutNote); end
+    local lockedText = state.lockList();
+    if lockedText ~= '' then imgui.TextColored({ 0.96, 0.79, 0.49, 1.0 }, 'Locked slots: ' .. lockedText); end
+    if state.castSummary then
+        for _, phase in ipairs({'Precast','Midcast'}) do
+            local text = state.castSummary[phase];
+            if text then imgui.TextWrapped(phase .. ' at boundary: ' .. text); end
+        end
+    end
+    if r and r.retries > 0 then imgui.Text('Slot retries: ' .. r.retries); end
+    if not r then return; end
+    imgui.TextWrapped(('Gear check: %s (%d/%d confirmed)'):format(state.gearLabel(), r.confirmed, #r.targets));
+    if #r.issues > 0 then
+        imgui.BeginChild('gm_equipment_issues', { 0, math.min(125, 18 + 22 * #r.issues) }, ImGuiChildFlags_Borders);
+        for _, line in ipairs(r.issues) do imgui.TextWrapped(line); end
+        imgui.EndChild();
+    end
+end
+
+-- v1.8.0: does an item fit the slot? Uses the item's own slot mask from the game data.
+-- Unknown items are never blocked.
+state.slotNameList = { [0] = 'Main', 'Sub', 'Range', 'Ammo', 'Head', 'Body', 'Hands', 'Legs', 'Feet',
+    'Neck', 'Waist', 'Ear1', 'Ear2', 'Ring1', 'Ring2', 'Back' };
+function state.itemSlotMask(id)
+    id = tonumber(id);
+    if not id or id <= 0 or id >= 65535 then return nil; end
+    state.fitCache = state.fitCache or {};
+    local mask = state.fitCache[id];
+    if mask == nil then
+        local ok, m = pcall(function()
+            local res = resources:GetItemById(id);
+            return res and tonumber(res.Slots);
+        end);
+        mask = (ok and type(m) == 'number' and m > 0) and m or false;
+        state.fitCache[id] = mask;
+    end
+    return mask or nil;
+end
+
+function state.itemFits(id, slot)
+    local mask = state.itemSlotMask(id);
+    if not mask then return true; end
+    return math.floor(mask / 2 ^ slot) % 2 == 1;
+end
+
+function state.fitSlotsText(id)
+    local mask = state.itemSlotMask(id);
+    if not mask then return '?'; end
+    local list = {};
+    for slot = 0, 15 do
+        if math.floor(mask / 2 ^ slot) % 2 == 1 then list[#list + 1] = state.slotNameList[slot]; end
+    end
+    return #list > 0 and table.concat(list, '/') or '?';
+end
+
+-- All set entries whose item cannot be worn in that slot.
+function state.checkSets()
+    local problems = {};
+    for setName, set in pairs(state.sets or {}) do
+        if type(set) == 'table' then
+            for slot = 0, 15 do
+                local key = state.slotNameList[slot];
+                local entry = set[key];
+                if type(entry) == 'table' and not entry.empty and type(entry.id) == 'number'
+                    and not state.itemFits(entry.id, slot) then
+                    problems[#problems + 1] = { set = setName, slot = key, item = entry.name or ('Item #' .. entry.id),
+                        belongs = state.fitSlotsText(entry.id) };
+                end
+            end
+        end
+    end
+    table.sort(problems, function(a, b) return (a.set .. a.slot):lower() < (b.set .. b.slot):lower(); end);
+    return problems;
+end
+
+function state.reportSetCheck(always)
+    local problems = state.checkSets();
+    if #problems == 0 then
+        if always then print('[GearMaster] Set check: all items are in slots where they can be worn.'); end
+        return;
+    end
+    print(('[GearMaster] Set check: %d item(s) are in a slot where they cannot be worn:'):format(#problems));
+    for i, pr in ipairs(problems) do
+        if i > 8 then print('[GearMaster]   ... see Action Manager > ADVANCED > SET CHECK'); break; end
+        print(('[GearMaster]   %s / %s: %s  (belongs to %s)'):format(pr.set, pr.slot, pr.item, pr.belongs));
+    end
+end
+
+-- v1.7.0 helpers ---------------------------------------------------------------
+-- Slots the game has sealed (encumbrance, e.g. in Odyssey / Sheol), from packet 0x1B.
+function state.isEncumbered(slot)
+    return state.encumbered ~= nil and state.encumbered[slot] == true;
+end
+
+-- HP / MP bonus of an item, read from its description ("HP+50", "MP-20").
+-- Pet, avatar, wyvern, automaton, luopan and set bonuses are ignored.
+function state.itemHPMP(id)
+    id = tonumber(id);
+    if not id or id <= 0 or id >= 65535 then return 0, 0; end
+    state.hpmpCache = state.hpmpCache or {};
+    local c = state.hpmpCache[id];
+    if c then return c[1], c[2]; end
+    local hp, mp = 0, 0;
+    pcall(function()
+        local res = resources:GetItemById(id);
+        local d = res and res.Description and (res.Description[1] or res.Description[0]);
+        if type(d) ~= 'string' then return; end
+        d = ' ' .. d:gsub('[\r\n]', ' ');
+        local cut = #d + 1;
+        for _, marker in ipairs({ 'Pet:', 'Avatar:', 'Wyvern:', 'Automaton:', 'Luopan:', 'Set:' }) do
+            local at = d:find(marker, 1, true);
+            if at and at < cut then cut = at; end
+        end
+        d = d:sub(1, cut - 1);
+        for stat, sign, num, pct in d:gmatch('[^%a]([HM]P)([%+%-])(%d+)(%%?)') do
+            if pct == '' then
+                local v = tonumber(num) * (sign == '-' and -1 or 1);
+                if stat == 'HP' then hp = hp + v; else mp = mp + v; end
+            end
+        end
+    end);
+    state.hpmpCache[id] = { hp, mp };
+    return hp, mp;
+end
+
+-- Order of the equip packets: manual "Early/Late" first, weapons (Main, Sub, Range,
+-- Ammo) next in slot order, then pieces that add HP/MP before pieces that remove it,
+-- so the maximum never dips lower than necessary while swapping.
+function state.orderQueue(queue, worn)
+    if #queue < 2 then return; end
+    for _, t in ipairs(queue) do
+        t.orderPrio, t.orderDelta = t.prio or 0, 0;
+        if state.autoOrder ~= false and t.slot >= 4 then
+            local nh, nm = 0, 0;
+            if not t.empty then nh, nm = state.itemHPMP(t.id); end
+            local oh, om = 0, 0;
+            local cur = worn[t.slot] or 0;
+            if cur > 0 then
+                pcall(function()
+                    local it = inventory:GetContainerItem(math.floor(cur / 256) % 256, cur % 256);
+                    if it and it.Id then oh, om = state.itemHPMP(it.Id); end
+                end);
+            end
+            t.orderDelta = (nh - oh) + (nm - om);
+        end
+    end
+    table.sort(queue, function(a, b)
+        if a.orderPrio ~= b.orderPrio then return a.orderPrio > b.orderPrio; end
+        local aw, bw = a.slot < 4, b.slot < 4;
+        if aw ~= bw then return aw; end
+        if a.orderDelta ~= b.orderDelta then return a.orderDelta > b.orderDelta; end
+        return a.slot < b.slot;
+    end);
+end
+
+local function equip_named_set(name, source)
+    if not gm_character or gm_detect_character() ~= gm_character or not state.dataLoaded then return false; end
     local set = state.sets[name];
     if not set then state.status = 'Missing set: ' .. tostring(name); return false; end
     local job = current_job();
@@ -2240,27 +2904,148 @@ local function equip_named_set(name)
         state.status = ('Set %s belongs to %s, not %s.'):format(name, set._job, job);
         return false;
     end
+    local now = os.clock();
+    local last = state.gearReport;
+    if last and last.name == name and last.set == set and last.job == job and last.source == (source or 'Action') and now - last.started < 0.25 then
+        last.source = source or 'Action';
+        return true;
+    end
+    local report = { name = name, job = job, set = set, source = source or 'Action',
+        started = now, retries = 0, nextCheck = now, confirmed = 0, phase = 'checking', targets = {}, issues = {} };
     local changed, missing = 0, 0;
-    local claimed = {};
+    local queue = {};
+    local claimed, scan = {}, state.invIndex();
+    local flat = state.resolveSet(name);
+    -- v1.6.0: what is worn right now (slot -> bag*256+index, 0 = empty).
+    local worn, keep = {}, {};
     for slot = 0, 15 do
-        local entry = set[equipped_slot_map[slot]];
-        if type(entry) == 'table' and type(entry.id) == 'number' then
-            local bag, idx = gm_find_saved_item(entry, claimed);
+        pcall(function()
+            local eq = inventory:GetEquippedItem(slot);
+            worn[slot] = eq and tonumber(eq.Index) or 0;
+        end);
+    end
+    -- Locked slots keep their item reserved. Items already worn in the right slot
+    -- are kept (like LuAshitacast): a second copy is never swapped in needlessly.
+    for slot = 0, 15 do
+        local key = equipped_slot_map[slot];
+        local cur = worn[slot];
+        if state.locks[key] or state.isEncumbered(slot) then
+            if cur and cur > 0 then claimed[cur] = true; end
+        else
+            local entry = flat[key];
+            if cur and cur > 0 and type(entry) == 'table' and type(entry.id) == 'number' then
+                local hex = entry.extraHex and entry.extraHex:gsub('%s+', ''):upper();
+                local probe = { bag = math.floor(cur / 256) % 256, idx = cur % 256, id = entry.id, hex = (hex ~= '' and hex) or nil };
+                if not claimed[cur] and state.slotCheck(probe) then
+                    claimed[cur] = true;
+                    keep[slot] = probe;
+                end
+            end
+        end
+    end
+    for slot = 0, 15 do
+        local key = equipped_slot_map[slot];
+        local entry = flat[key];
+        if state.locks[key] or state.isEncumbered(slot) then
+            -- Locked or encumbered slot: never touched, its current item stays reserved.
+            entry = nil;
+        end
+        if type(entry) == 'table' and entry.empty == true then
+            -- v1.7.0: this set takes the slot off.
+            local cur = worn[slot] or 0;
+            local t = { slot = slot, empty = true, bag = math.floor(cur / 256) % 256, idx = 0,
+                prio = tonumber(entry.priority), label = key .. ': (take off)' };
+            report.targets[#report.targets + 1] = t;
+            local intent = state.slotIntent and state.slotIntent[slot];
+            local reversing = intent and intent.index ~= 0 and now - intent.sent < 1.5;
+            if cur > 0 or reversing then
+                if cur == 0 and intent then t.bag = math.floor(intent.index / 256) % 256; end
+                t.reversing = reversing and cur == 0;
+                queue[#queue + 1] = t;
+            end
+        elseif type(entry) == 'table' and type(entry.id) == 'number' then
+            local bag, idx, reason;
+            if not state.itemFits(entry.id, slot) then
+                -- v1.8.0: never send an item into a slot it cannot be worn in.
+                reason = 'wrong slot: belongs to ' .. state.fitSlotsText(entry.id);
+                state.log(('WRONG SLOT %s / %s: %s belongs to %s'):format(name, key, tostring(entry.name or entry.id), state.fitSlotsText(entry.id)));
+            elseif keep[slot] then bag, idx = keep[slot].bag, keep[slot].idx;
+            else bag, idx, reason = gm_find_saved_item(entry, claimed, scan); end
+            local label = entry.name;
+            if not label or label == '' then
+                local ok, text = pcall(item_name, entry.id);
+                label = ok and text or ('Item #' .. entry.id);
+            end
+            local hex = entry.extraHex and entry.extraHex:gsub('%s+', ''):upper();
+            report.targets[#report.targets + 1] = {
+                slot = slot, bag = bag, idx = idx, id = entry.id, hex = hex ~= '' and hex or nil, reason = reason,
+                label = equipped_slot_map[slot] .. ': ' .. label, prio = tonumber(entry.priority)
+            };
             if bag and idx then
                 local desiredIndex = bag * 256 + idx;
                 claimed[desiredIndex] = true;
-                local equipped = inventory:GetEquippedItem(slot);
-                if not equipped or equipped.Index ~= desiredIndex then
-                    local packet = { 0, 0, 0, 0, idx, slot, bag, 0 };
-                    AshitaCore:GetPacketManager():AddOutgoingPacket(0x50, packet);
-                    changed = changed + 1;
+                local readable, equipped = pcall(function() return inventory:GetEquippedItem(slot); end);
+                if not readable then
+                    report.targets[#report.targets].reason = 'read failed';
+                    missing = missing + 1;
+                else
+                    local intent = state.slotIntent and state.slotIntent[slot];
+                    local reversing = intent and intent.index ~= desiredIndex and now - intent.sent < 1.5;
+                    if reversing or not equipped or tonumber(equipped.Index) ~= desiredIndex then
+                        local t = report.targets[#report.targets];
+                        t.reversing = reversing and equipped and tonumber(equipped.Index) == desiredIndex;
+                        queue[#queue + 1] = t;
+                    end
                 end
             else
                 missing = missing + 1;
             end
         end
     end
-    state.status = ('Equipped %s: %d changed, %d missing/ambiguous.'):format(name, changed, missing);
+    -- v1.7.0: swap order (manual priority, weapons first, then HP/MP-safe order).
+    state.orderQueue(queue, worn);
+    -- v1.6.0: an item we want that is worn in ANOTHER slot is taken off first.
+    local freed = 0;
+    for _, target in ipairs(queue) do
+        local want = target.empty and -1 or (target.bag * 256 + target.idx);
+        for other = 0, 15 do
+            if other ~= target.slot and worn[other] == want and not state.locks[equipped_slot_map[other]]
+                and not state.isEncumbered(other) then
+                if state.requestUnequip(other, target.bag) then
+                    freed = freed + 1;
+                    worn[other] = 0;
+                end
+            end
+        end
+    end
+    if freed > 0 then state.log(('EQUIP %s: %d item(s) moved between slots (unequipped first)'):format(name, freed)); end
+    -- Precast (and any change of 9+ slots) goes out as one set packet; everything
+    -- else slot by slot. /gm batch off turns the set packet off.
+    local style = 'single';
+    if #queue > 0 then
+        local useSet = state.equipBatch and (state.equipBatch == 'all' and #queue >= 2
+            or report.source == 'Precast' or report.source == 'Preshot' or #queue >= 9);
+        if #queue == 1 then useSet = false; end
+        local failed = {};
+        if useSet then
+            local sentList;
+            sentList, failed, style = state.requestBatch(queue, now);
+            changed = changed + #sentList;
+        else
+            for _, target in ipairs(queue) do
+                if state.requestSlot(target, now) then changed = changed + 1; else failed[#failed + 1] = target; end
+            end
+        end
+        for _, target in ipairs(failed) do
+            target.reason = 'request failed or item moved';
+            missing = missing + 1;
+        end
+    end
+    report.unresolved = missing;
+    state.gearReport = report;
+    state.checkGear(now, true);
+    state.status = ('%s: %d requested, %d unresolved.'):format(name, changed, missing);
+    state.log(('EQUIP %s [%s] requested=%d unresolved=%d packet=%s'):format(name, report.source, changed, missing, style));
     return true;
 end
 
@@ -2277,7 +3062,8 @@ local function combat_state()
     if not ok or type(status) ~= 'number' then return nil; end
     if status == 1 then return 'Engaged'; end
     if status == 0 then return 'Idle'; end
-    return nil; -- Resting, zoning and other states must not trigger a swap.
+    if status == 33 then return 'Resting'; end -- /heal; only swaps if a Resting set is configured
+    return nil; -- Zoning and other states must not trigger a swap.
 end
 
 local function default_set_name(job, combat)
@@ -2366,15 +3152,64 @@ local function active_buff_rule(job)
     return best;
 end
 
+-- Which default set applies right now? A configured Resting set wins over buff
+-- rules while resting (otherwise any active buff keeps the Idle/buff gear on and
+-- /heal never swaps). Without a Resting set, buff rules apply as before.
+function state.pickDefault(job, combat)
+    -- v1.8.0: while the pet performs a move, its rule wins over the default sets.
+    local pa = state.petAction;
+    if pa and state.findActionRule then
+        if os.clock() > pa.deadline then
+            state.petAction = nil;
+        else
+            local rule = state.findActionRule('Pet Action', pa.name, nil, nil);
+            if rule and state.sets[rule.set] then
+                return rule.set, nil, { petAction = true, trigger = 'Pet Action', name = pa.name, set = rule.set };
+            end
+        end
+    end
+    local sit = state.situationForState(job, combat);
+    if sit then return sit.set, nil, sit; end
+    if combat == 'Resting' then
+        local restName = default_set_name(job, 'Resting');
+        if restName and state.sets[restName] then return restName, nil; end
+    end
+    local rule = active_buff_rule(job);
+    -- v1.8.2: own Idle / Engaged set while a pet is out (per pet first, then any pet).
+    if not rule and (combat == 'Idle' or combat == 'Engaged') then
+        local cfg = state.defaults[job];
+        if type(cfg) == 'table' and (cfg.PetIdle or cfg.PetEngaged or cfg.PetIdleBy) then
+            local petName = state.petName and state.petName();
+            if petName then
+                local petSet;
+                if combat == 'Idle' then
+                    petSet = type(cfg.PetIdleBy) == 'table' and cfg.PetIdleBy[petName] or nil;
+                    if not (petSet and state.sets[petSet]) then petSet = cfg.PetIdle; end
+                else
+                    petSet = cfg.PetEngaged;
+                end
+                if type(petSet) == 'string' and state.sets[petSet] then
+                    return petSet, nil, { petOut = true, name = petName, set = petSet };
+                end
+            end
+        end
+    end
+    local name = rule and rule.set or default_set_name(job, combat);
+    if name and state.sets[name] then return name, rule; end
+    return nil, nil;
+end
+
 local function apply_default(force)
     local job, combat = current_job(), combat_state();
     if job == 'Unknown' or not combat then return; end
-    local buffRule = active_buff_rule(job);
-    local name = buffRule and buffRule.set or default_set_name(job, combat);
-    if not name or not state.sets[name] then return; end
-    local key = job .. ':' .. combat .. ':' .. name;
+    local name, buffRule, sit = state.pickDefault(job, combat);
+    if not name then return; end
+    local source = sit and (sit.petAction and ('Pet ' .. tostring(sit.name))
+            or sit.petOut and (combat .. ' with ' .. tostring(sit.name)) or ('Situation ' .. combat))
+        or buffRule and ('Buff ' .. tostring(buffRule.buffId)) or combat;
+    local key = job .. ':' .. combat .. ':' .. name .. ':' .. source;
     if force or state.lastDefault ~= key then
-        if equip_named_set(name) then
+        if equip_named_set(name, source) then
             state.lastDefault = key;
             state.returnStatus = 'Default: ' .. name .. ' (' .. combat .. ')';
         end
@@ -2422,19 +3257,1867 @@ local function action_category(data)
 end
 
 local function tick_defaults()
-    if not state.autoEquip then return; end
-    local job, combat = current_job(), combat_state();
-    -- Poll at most once per second; a buff change can replace the default set.
     local now = os.clock();
-    if now - (state.lastBuffCheck or 0) >= 1 then
-        state.lastBuffCheck = now;
-        if not state.pendingAction then apply_default(false); end
+    if not state.autoEquip then
+        if state.pendingAction and state.pendingAction.hold then state.cancelHold('Auto Equip OFF'); end
+        state.checkGear(now, true); return;
     end
-    if job ~= state.lastJob or combat ~= state.lastCombat then
-        state.lastJob, state.lastCombat = job, combat;
-        state.lastDefault = nil;
-        -- Never override a live action with a combat-state transition.
-        if not state.pendingAction then apply_default(true); end
+    if state.zoning then
+        if state.zoneResume and now >= state.zoneResume then
+            state.zoning, state.zoneResume, state.lastDefault = false, nil, nil;
+            state.log('ZONE: automatic swaps resumed');
+        else
+            return;
+        end
+    end
+    if state.forceUntil then
+        if now < state.forceUntil then state.checkGear(now); return; end
+        state.forceUntil, state.forceSet, state.lastDefault = nil, nil, nil;
+        state.status = 'Set hold ended; automatic rules resumed.';
+    end
+    local job, combat = current_job(), combat_state();
+    local pending = state.pendingAction;
+    if pending and pending.hold then
+        state.updateHold(pending, now, job, combat);
+        if state.pendingAction then return; end
+        pending = nil;
+    end
+    if pending and pending.midDue and not pending.midDone and now >= pending.midDue then
+        pending.midDone = true;
+        state.log('MIDCAST LATE ' .. tostring(pending.name) .. ': swapping now');
+        if equip_named_set(pending.midcastSet, 'Midcast') then state.returnStatus = 'Spell midcast (late): ' .. pending.name; end
+    end
+    if pending and (pending.job ~= job or now >= pending.deadline) then
+        state.timeoutNote = pending.job ~= job and 'Action cleared on job change.'
+            or ('Timed out: ' .. pending.name .. '. Default rules resumed.');
+        state.log('TIMEOUT ' .. tostring(pending.kind) .. ' ' .. tostring(pending.name) .. ' (phase ' .. tostring(pending.phase) .. ')');
+        state.pendingAction, state.lastDefault = nil, nil;
+    end
+    state.checkGear(now);
+    if state.petAction and now > state.petAction.deadline then state.petActionEnd('TIMEOUT'); end
+    local changed = job ~= state.lastJob or combat ~= state.lastCombat;
+    state.lastJob, state.lastCombat = job, combat;
+    if changed then state.lastDefault = nil; end
+    if state.pendingAction or not combat or job == 'Unknown' then return; end
+    -- Coalesce buff polling and state changes into one evaluation per frame.
+    if changed or not state.lastDefault or now - (state.lastBuffCheck or 0) >= 0.3 then
+        state.lastBuffCheck = now;
+        apply_default(false);
+    end
+end
+
+-- v1.3.0: situations (conditional equipment) ---------------------------------
+-- BEGIN-LOGIC
+state.weatherNames = { [0] = 'Clear', [1] = 'Sunshine', [2] = 'Clouds', [3] = 'Fog',
+    [4] = 'Fire', [5] = 'Fire', [6] = 'Water', [7] = 'Water', [8] = 'Earth', [9] = 'Earth',
+    [10] = 'Wind', [11] = 'Wind', [12] = 'Ice', [13] = 'Ice', [14] = 'Thunder', [15] = 'Thunder',
+    [16] = 'Light', [17] = 'Light', [18] = 'Dark', [19] = 'Dark' };
+state.dayNames = { [0] = 'Firesday', 'Earthsday', 'Watersday', 'Windsday', 'Iceday', 'Lightningday', 'Lightsday', 'Darksday' };
+state.weatherOptions = { 'Any', 'Clear / no weather',
+    'Fire', 'Fire (double)', 'Water', 'Water (double)', 'Earth', 'Earth (double)', 'Wind', 'Wind (double)',
+    'Ice', 'Ice (double)', 'Thunder', 'Thunder (double)', 'Light', 'Light (double)', 'Dark', 'Dark (double)' };
+state.dayOptions = { 'Any', 'Firesday', 'Earthsday', 'Watersday', 'Windsday', 'Iceday', 'Lightningday', 'Lightsday', 'Darksday' };
+state.todOptions = { 'Any', 'Daytime (06:00-18:00)', 'Nighttime (18:00-06:00)' };
+state.petOptions = { 'Any', 'Active', 'None' };
+state.elemOptions = { 'Any', 'Weather or day', 'Weather', 'Day' };
+state.sitTriggers = { 'Idle', 'Engaged', 'Resting', 'Any state', 'Weaponskill', 'Job Ability', 'Pet Ability', 'Spell Precast', 'Spell Midcast', 'Ranged Preshot', 'Ranged Midshot', 'Item', 'Pet Action' };
+
+-- Game clock and weather are read from the client's memory, using the same
+-- signatures as LuAshitacast 2.14 (c) ThornyFFXI, MIT license (see
+-- LICENSE_LuAshitacast.txt). If a signature is not found, GearMaster falls back to a
+-- computed clock and to the weather packets.
+state.stormWeather = { [178] = 4, [179] = 12, [180] = 10, [181] = 8, [182] = 14, [183] = 6, [184] = 16, [185] = 18,
+    [589] = 5, [590] = 13, [591] = 11, [592] = 9, [593] = 15, [594] = 7, [595] = 17, [596] = 19 };
+
+function state.memInit()
+    state.memReady = true;
+    local function scan(pattern)
+        local ok, addr = pcall(function() return ashita.memory.find('FFXiMain.dll', 0, pattern, 0, 0); end);
+        return (ok and type(addr) == 'number') and addr or 0;
+    end
+    state.pVanaTime = scan('B0015EC390518B4C24088D4424005068');
+    state.pWeather = scan('66A1????????663D????72');
+    state.log(('MEMORY clock=%s weather=%s'):format(state.pVanaTime ~= 0 and 'found' or 'NOT found',
+        state.pWeather ~= 0 and 'found' or 'NOT found'));
+end
+
+function state.memTime()
+    if not state.memReady then state.memInit(); end
+    if not state.pVanaTime or state.pVanaTime == 0 then return nil; end
+    local ok, raw = pcall(function()
+        local ptr = ashita.memory.read_uint32(state.pVanaTime + 0x34);
+        if ptr == 0 then return nil; end
+        return ashita.memory.read_uint32(ptr + 0x0C) + 92514960;
+    end);
+    if ok and type(raw) == 'number' then return raw; end
+end
+
+function state.memWeather()
+    if not state.memReady then state.memInit(); end
+    if not state.pWeather or state.pWeather == 0 then return nil; end
+    local ok, w = pcall(function()
+        local ptr = ashita.memory.read_uint32(state.pWeather + 0x02);
+        if ptr == 0 then return nil; end
+        return ashita.memory.read_uint8(ptr);
+    end);
+    if ok and type(w) == 'number' and w <= 19 then return w; end
+end
+
+-- Day number (0 = Firesday) and hour of the Vana'diel clock.
+function state.vana()
+    local raw = state.memTime();
+    if raw then
+        state.clockSource = 'game memory';
+        return math.floor(raw / 3456) % 8, math.floor(raw / 144) % 24;
+    end
+    state.clockSource = 'computed';
+    local t = (os.time() - 1009810800) * 25;
+    return math.floor(t / 86400) % 8, math.floor(t / 3600) % 24;
+end
+
+-- Effective weather: a Scholar storm buff replaces the zone weather. Returns id, source.
+function state.currentWeather()
+    local now = os.clock();
+    local c = state.weatherCache;
+    if c and now - c.t < 0.25 then return c.id, c.src; end
+    local id, src;
+    local buffs = live_buffs();
+    if buffs then
+        for buffId, weather in pairs(state.stormWeather) do
+            if buffs[buffId] then id, src = weather, 'storm buff'; break; end
+        end
+    end
+    if id == nil then
+        local m = state.memWeather();
+        if m ~= nil then id, src = m, 'game memory';
+        elseif state.weather ~= nil then id, src = state.weather, 'packet'; end
+    end
+    if state.logEnabled and src ~= 'storm buff' and id ~= state.lastLoggedWeather then
+        state.lastLoggedWeather = id;
+        state.log('WEATHER now ' .. tostring(id) .. ' (' .. tostring(src) .. ')');
+    end
+    state.weatherCache = { t = now, id = id, src = src };
+    return id, src;
+end
+
+function state.weatherText()
+    local id, src = state.currentWeather();
+    if id == nil then return 'unknown (no data yet)'; end
+    local name = state.weatherNames[id] or ('#' .. tostring(id));
+    if id >= 4 and id % 2 == 1 then name = name .. ' (double)'; end
+    if src == 'storm buff' then name = name .. ' [storm buff]'; end
+    return name;
+end
+
+-- v2.0.1: a weather condition can name several elements: "Fire,Ice" (any strength)
+-- or "Fire!,Ice!" (double only); "Clear" = no elemental weather. The old single
+-- values ("Fire", "Fire (double)", "Clear / no weather") keep working unchanged.
+state.weatherElements = { 'Fire', 'Ice', 'Wind', 'Earth', 'Thunder', 'Water', 'Light', 'Dark' };
+function state.weatherParse(want)
+    local sel, double = {}, false;
+    want = tostring(want or '');
+    if want == '' or want == 'Any' then return sel, double; end
+    if want == 'Clear / no weather' then sel.Clear = true; return sel, double; end
+    local e = want:match('^(%a+) %(double%)$');
+    if e then sel[e] = true; return sel, true; end
+    for tok in want:gmatch('[^,]+') do
+        tok = tok:match('^%s*(.-)%s*$');
+        if tok:sub(-1) == '!' then double = true; tok = tok:sub(1, -2); end
+        if tok ~= '' then sel[tok] = true; end
+    end
+    return sel, double;
+end
+
+function state.weatherBuild(sel, double)
+    local list = {};
+    if sel.Clear then list[#list + 1] = 'Clear'; end
+    for _, e in ipairs(state.weatherElements) do if sel[e] then list[#list + 1] = e; end end
+    if #list == 0 then return 'Any'; end
+    if #list == 1 then
+        if list[1] == 'Clear' then return 'Clear / no weather'; end
+        return double and (list[1] .. ' (double)') or list[1];
+    end
+    for i, v in ipairs(list) do if double and v ~= 'Clear' then list[i] = v .. '!'; end end
+    return table.concat(list, ',');
+end
+
+function state.weatherLabel(want)
+    local sel, double = state.weatherParse(want);
+    local list = {};
+    if sel.Clear then list[#list + 1] = 'no weather'; end
+    for _, e in ipairs(state.weatherElements) do if sel[e] then list[#list + 1] = e; end end
+    if #list == 0 then return tostring(want); end
+    return table.concat(list, ' or ') .. (double and ' (double only)' or '');
+end
+
+function state.weatherMatches(want)
+    local id = state.currentWeather();
+    if id == nil then return false; end
+    if type(want) == 'string' and (want:find(',', 1, true) or want:sub(-1) == '!') then
+        local sel, double = state.weatherParse(want);
+        if id <= 3 then return sel.Clear == true; end
+        local name = state.weatherNames[id];
+        if not sel[name] then return false; end
+        return not double or id % 2 == 1;
+    end
+    if want == 'Clear / no weather' then return id <= 3; end
+    if id < 4 then return false; end
+    local elem, double = want:match('^(%a+) %(double%)$');
+    if elem then return state.weatherNames[id] == elem and id % 2 == 1; end
+    return state.weatherNames[id] == want;
+end
+
+function state.liveValues(force)
+    local now = os.clock();
+    local c = state.liveCache;
+    if c and not force and now - c.t < 0.25 then return c.v; end
+    local v = {};
+    local function try(fn) local ok, r = pcall(fn); if ok then return r; end end
+    local mm = try(function() return AshitaCore:GetMemoryManager(); end);
+    if mm then
+        local party = try(function() return mm:GetParty(); end);
+        local player = try(function() return mm:GetPlayer(); end);
+        local entity = try(function() return mm:GetEntity(); end);
+        local target = try(function() return mm:GetTarget(); end);
+        if party then
+            v.hp = try(function() return party:GetMemberHPPercent(0); end);
+            v.mp = try(function() return party:GetMemberMPPercent(0); end);
+            v.tp = try(function() return party:GetMemberTP(0); end);
+            local zid = try(function() return party:GetMemberZone(0); end);
+            if type(zid) == 'number' then
+                local zname = try(function() return AshitaCore:GetResourceManager():GetString('zones.names', zid); end);
+                v.zone = (type(zname) == 'string' and zname ~= '') and zname or ('Zone #' .. tostring(zid));
+            end
+            local mi = try(function() return party:GetMemberTargetIndex(0); end);
+            if entity and type(mi) == 'number' and mi > 0 then
+                local pi = try(function() return entity:GetPetTargetIndex(mi); end);
+                if type(pi) == 'number' then v.pet = pi > 0; end
+            end
+        end
+        if player then
+            local sj = try(function() return player:GetSubJob(); end);
+            if type(sj) == 'number' and sj >= 1 and sj <= 22 then v.subjob = jobs[sj + 1]; end
+            v.level = try(function() return player:GetMainJobLevel(); end);
+            v.mpMax = try(function() return player:GetMPMax(); end);
+            v.pettp = try(function() return player:GetPetTP(); end);
+        end
+        if party then
+            v.mpNow = try(function() return party:GetMemberMP(0); end);
+            local n = 0;
+            for i = 0, 5 do
+                local active = try(function() return party:GetMemberIsActive(i); end);
+                if active == true or (type(active) == 'number' and active ~= 0) then n = n + 1; end
+            end
+            v.party = n > 0 and n or nil;
+            local mi = try(function() return party:GetMemberTargetIndex(0); end);
+            if entity and type(mi) == 'number' and mi > 0 then
+                local pi = try(function() return entity:GetPetTargetIndex(mi); end);
+                if type(pi) == 'number' and pi > 0 then v.pethp = try(function() return entity:GetHPPercent(pi); end); end
+            end
+        end
+        v.weapon = try(function()
+            local eq = inventory:GetEquippedItem(0);
+            local index = eq and tonumber(eq.Index);
+            if not index or index == 0 then return nil; end
+            local it = inventory:GetContainerItem(math.floor(index / 256) % 256, index % 256);
+            local res = it and resources:GetItemById(it.Id);
+            return res and res.Name and (res.Name[1] or res.Name[0]);
+        end);
+        if target and entity then
+            local ti = try(function() return target:GetTargetIndex(0); end);
+            if type(ti) == 'number' and ti > 0 then
+                local tn = try(function() return entity:GetName(ti); end);
+                if type(tn) == 'string' and tn ~= '' then v.target = tn; end
+                v.thp = try(function() return entity:GetHPPercent(ti); end);
+                local d2 = try(function() return entity:GetDistance(ti); end);
+                if type(d2) == 'number' and d2 >= 0 then v.dist = math.floor(math.sqrt(d2) * 10 + 0.5) / 10; end
+            end
+        end
+    end
+    for _, k in ipairs({ 'hp', 'mp', 'tp', 'thp', 'level', 'mpMax', 'mpNow', 'pettp', 'pethp' }) do if type(v[k]) ~= 'number' then v[k] = nil; end end
+    if type(v.weapon) ~= 'string' then v.weapon = nil; end
+    if v.pethp == nil then v.pettp = nil; end
+    state.liveCache = { t = now, v = v };
+    return v;
+end
+
+-- One check per active condition: { label, ok, now }.
+function state.condChecks(cond, live)
+    local out = {};
+    if type(cond) ~= 'table' then return out; end
+    live = live or state.liveValues();
+    local function add(label, ok, now) out[#out + 1] = { label = label, ok = ok == true, now = tostring(now) }; end
+    if cond.weather and cond.weather ~= 'Any' then
+        add('Weather: ' .. state.weatherLabel(cond.weather), state.weatherMatches(cond.weather), state.weatherText());
+    end
+    if cond.day and cond.day ~= 'Any' then
+        local d = state.vana();
+        add('Day: ' .. cond.day, state.dayNames[d] == cond.day, state.dayNames[d]);
+    end
+    if cond.tod and cond.tod ~= 'Any' then
+        local _, h = state.vana();
+        local isDay = h >= 6 and h < 18;
+        add('Time: ' .. cond.tod, (cond.tod:find('^Day') and isDay) or (cond.tod:find('^Night') and not isDay),
+            ('%02d:00'):format(h));
+    end
+    local function range(key, label, value, below)
+        local limit = tonumber(cond[key]);
+        if limit then
+            local ok = value ~= nil and ((below and value < limit) or (not below and value > limit));
+            add(('%s %s %s'):format(label, below and '<' or '>', tostring(limit)), ok, value == nil and 'unknown' or value);
+        end
+    end
+    range('hpBelow', 'HP%', live.hp, true);  range('hpAbove', 'HP%', live.hp, false);
+    range('mpBelow', 'MP%', live.mp, true);  range('mpAbove', 'MP%', live.mp, false);
+    range('tpBelow', 'TP', live.tp, true);   range('tpAbove', 'TP', live.tp, false);
+    if cond.subjob and cond.subjob ~= 'Any' then
+        add('Subjob: ' .. cond.subjob, live.subjob == cond.subjob, live.subjob or 'unknown');
+    end
+    if cond.pet and cond.pet ~= 'Any' then
+        add('Pet: ' .. cond.pet, (cond.pet == 'Active' and live.pet == true) or (cond.pet == 'None' and live.pet == false),
+            live.pet == nil and 'unknown' or (live.pet and 'active' or 'none'));
+    end
+    if type(cond.zone) == 'string' and cond.zone ~= '' then
+        add('Zone contains "' .. cond.zone .. '"',
+            live.zone ~= nil and live.zone:lower():find(cond.zone:lower(), 1, true) ~= nil, live.zone or 'unknown');
+    end
+    if type(cond.target) == 'string' and cond.target ~= '' then
+        add('Target contains "' .. cond.target .. '"',
+            live.target ~= nil and live.target:lower():find(cond.target:lower(), 1, true) ~= nil, live.target or 'no target');
+    end
+    -- v1.6.0 conditions ------------------------------------------------------
+    range('thpBelow', 'Target HP%', live.thp, true);  range('thpAbove', 'Target HP%', live.thp, false);
+    range('distBelow', 'Distance', live.dist, true);  range('distAbove', 'Distance', live.dist, false);
+    range('lvlBelow', 'Level', live.level, true);
+    if type(cond.mode) == 'string' and cond.mode ~= '' then
+        local mname, mval = cond.mode:match('^(.-)=(.*)$');
+        local cur = mname and state.modeGet(current_job(), mname) or nil;
+        add('Mode ' .. (mname or '?') .. ' = ' .. (mval or '?'), cur ~= nil and mval ~= nil and cur:lower() == mval:lower(), cur or 'mode missing');
+    end
+    if type(cond.buff) == 'string' and cond.buff ~= '' then
+        local names = state.activeBuffNames();
+        add('Buff active: ' .. cond.buff, names ~= nil and state.hasBuffName(names, cond.buff), names and state.buffListText(names) or 'unknown');
+    end
+    if type(cond.nobuff) == 'string' and cond.nobuff ~= '' then
+        local names = state.activeBuffNames();
+        add('Buff missing: ' .. cond.nobuff, names ~= nil and not state.hasBuffName(names, cond.nobuff), names and state.buffListText(names) or 'unknown');
+    end
+    -- v1.7.0 conditions -------------------------------------------------------
+    if cond.moonPhase and cond.moonPhase ~= 'Any' then
+        local phase, pct = state.moon();
+        add('Moon: ' .. cond.moonPhase, phase == cond.moonPhase, ('%s %d%%'):format(phase, pct));
+    end
+    if cond.moonBelow ~= nil or cond.moonAbove ~= nil then
+        local _, pct = state.moon();
+        range('moonBelow', 'Moon %', pct, true); range('moonAbove', 'Moon %', pct, false);
+    end
+    local hf, ht = tonumber(cond.hourFrom), tonumber(cond.hourTo);
+    if hf or ht then
+        local _, h = state.vana();
+        hf, ht = hf or 0, ht or 24;
+        local inside;
+        if hf <= ht then inside = h >= hf and h < ht; else inside = h >= hf or h < ht; end
+        add(('Hour %02d:00 - %02d:00'):format(hf, ht), inside, ('%02d:00'):format(h));
+    end
+    if cond.actTarget and cond.actTarget ~= 'Any' then
+        local kind = state.targetKind(state.curTargetIndex);
+        add('Action target: ' .. cond.actTarget, kind == cond.actTarget, kind or 'no action');
+    end
+    if cond.mppAfterBelow ~= nil then
+        local after;
+        if state.curMpCost and live.mpNow and live.mpMax and live.mpMax > 0 then
+            after = math.floor((live.mpNow - state.curMpCost) * 100 / live.mpMax);
+        end
+        range('mppAfterBelow', 'MP% after cast', after, true);
+    end
+    if type(cond.weapon) == 'string' and cond.weapon ~= '' then
+        add('Main weapon contains "' .. cond.weapon .. '"',
+            live.weapon ~= nil and live.weapon:lower():find(cond.weapon:lower(), 1, true) ~= nil, live.weapon or 'none');
+    end
+    if type(cond.countBuff) == 'string' and cond.countBuff ~= '' then
+        local n = state.buffCount(cond.countBuff);
+        local need = tonumber(cond.countMin) or 1;
+        add(('Buff "%s" at least %d'):format(cond.countBuff, need), n ~= nil and n >= need, n == nil and 'unknown' or n);
+    end
+    range('partyBelow', 'Party members', live.party, true);  range('partyAbove', 'Party members', live.party, false);
+    range('petHpBelow', 'Pet HP%', live.pethp, true);  range('petHpAbove', 'Pet HP%', live.pethp, false);
+    range('petTpAbove', 'Pet TP', live.pettp, false);
+    if cond.elem and cond.elem ~= 'Any' then
+        local el = state.curElement;
+        local wid = state.currentWeather();
+        local welem = (wid and wid >= 4) and state.weatherNames[wid] or nil;
+        local delem = state.dayElements[(state.vana())];
+        local ok = el ~= nil and (((cond.elem == 'Weather or day' or cond.elem == 'Weather') and welem == el)
+            or ((cond.elem == 'Weather or day' or cond.elem == 'Day') and delem == el));
+        add('Element matches ' .. cond.elem:lower(), ok, ('%s / weather %s / day %s'):format(el or 'no element', welem or 'none', delem or '?'));
+    end
+    return out;
+end
+
+-- v1.6.0: active buffs by name (lower case), cached briefly.
+function state.activeBuffNames()
+    local now = os.clock();
+    local c = state.buffNameCache;
+    if c and now - c.t < 0.25 then return c.names; end
+    local ids = live_buffs();
+    local names;
+    if ids then
+        names = {};
+        for id in pairs(ids) do
+            local ok, n = pcall(function() return resources:GetString('buffs.names', id); end);
+            names[#names + 1] = { id = id, name = (ok and type(n) == 'string' and n ~= '') and n:lower() or ('#' .. id) };
+        end
+    end
+    state.buffNameCache = { t = now, names = names };
+    return names;
+end
+
+function state.hasBuffName(names, want)
+    want = tostring(want or ''):lower():match('^%s*(.-)%s*$');
+    local wantId = tonumber(want);
+    for _, b in ipairs(names) do
+        if b.name == want or (wantId and b.id == wantId) then return true; end
+    end
+    return false;
+end
+
+function state.buffListText(names)
+    local parts = {};
+    for i, b in ipairs(names) do
+        if i > 6 then parts[#parts + 1] = '...'; break; end
+        parts[#parts + 1] = b.name;
+    end
+    return #parts > 0 and table.concat(parts, ', ') or 'no buffs';
+end
+
+-- v1.6.0 MODES --------------------------------------------------------------
+-- A mode is a named switch with a list of values (e.g. Accuracy: Normal/Mid/High).
+-- The definitions are saved per job; the current value lives in memory only and
+-- starts at the first value after a reload.
+function state.modeList(job)
+    local cfg = state.defaults[job];
+    return (type(cfg) == 'table' and type(cfg.Modes) == 'table') and cfg.Modes or {};
+end
+
+function state.modeFind(job, name)
+    name = tostring(name or ''):lower();
+    for i, m in ipairs(state.modeList(job)) do
+        if type(m) == 'table' and type(m.name) == 'string' and m.name:lower() == name then return m, i; end
+    end
+end
+
+function state.modeGet(job, name)
+    local m = state.modeFind(job, name);
+    if not m or type(m.values) ~= 'table' or #m.values == 0 then return nil; end
+    local jv = state.modeValues and state.modeValues[job];
+    local v = jv and jv[m.name:lower()];
+    for _, x in ipairs(m.values) do if x == v then return v; end end
+    return m.values[1];
+end
+
+-- value nil = next value. Returns mode name and new value, or nil.
+function state.modeSet(job, name, value)
+    local m = state.modeFind(job, name);
+    if not m or type(m.values) ~= 'table' or #m.values == 0 then return nil; end
+    local cur = state.modeGet(job, m.name);
+    local new;
+    if value == nil or value == '' then
+        for i, x in ipairs(m.values) do if x == cur then new = m.values[(i % #m.values) + 1]; break; end end
+        new = new or m.values[1];
+    else
+        for _, x in ipairs(m.values) do if x:lower() == tostring(value):lower() then new = x; break; end end
+        if not new then return nil; end
+    end
+    state.modeValues = state.modeValues or {};
+    state.modeValues[job] = state.modeValues[job] or {};
+    state.modeValues[job][m.name:lower()] = new;
+    state.lastDefault, state.defaultNameCache, state.liveCache = nil, nil, nil;
+    state.log('MODE ' .. m.name .. ' = ' .. new);
+    return m.name, new;
+end
+
+function state.modesText(job)
+    local parts = {};
+    for _, m in ipairs(state.modeList(job)) do
+        if type(m) == 'table' and m.name then parts[#parts + 1] = m.name .. ': ' .. tostring(state.modeGet(job, m.name)); end
+    end
+    return table.concat(parts, '  |  ');
+end
+
+function state.modeChoices(job)
+    local list = { 'Any' };
+    for _, m in ipairs(state.modeList(job)) do
+        if type(m) == 'table' and type(m.values) == 'table' then
+            for _, v in ipairs(m.values) do list[#list + 1] = m.name .. '=' .. v; end
+        end
+    end
+    return list;
+end
+
+function state.drawModes()
+    local gold, dim, good = { 0.96, 0.79, 0.49, 1.0 }, { 0.62, 0.72, 0.84, 1.0 }, { 0.55, 0.88, 0.55, 1.0 };
+    local job = current_job();
+    if job == 'Unknown' then imgui.Text('Waiting for main job detection.'); return; end
+    imgui.TextWrapped('A mode is your own switch, for example "Accuracy" with the values Normal, Mid and High. Change it with a click or a macro, then use it as a condition in SITUATIONS (condition "Mode"). This replaces the variables that LuAshitacast users write in Lua.');
+    imgui.TextColored(dim, 'Modes start at their first value after a reload or job change.');
+    imgui.Spacing();
+    local list = state.modeList(job);
+    if #list == 0 then imgui.TextColored(dim, 'No modes for ' .. job .. ' yet. Create one below.'); end
+    for i, m in ipairs(list) do
+        if type(m) == 'table' and type(m.values) == 'table' then
+            local cur = state.modeGet(job, m.name);
+            imgui.TextColored(gold, m.name);
+            imgui.SameLine();
+            for k, v in ipairs(m.values) do
+                local active = v == cur;
+                imgui.PushStyleColor(21, active and { 0.26, 0.33, 0.16, 1.0 } or { 0.075, 0.14, 0.23, 1.0 });
+                if imgui.Button(v .. '##gm_mode_' .. i .. '_' .. k) then state.modeSet(job, m.name, v); end
+                imgui.PopStyleColor(1);
+                imgui.SameLine();
+            end
+            if state.modeConfirm == job .. ':' .. m.name then
+                if imgui.Button('CONFIRM DELETE##gm_mode_del_' .. i) then
+                    local removed = table.remove(list, i);
+                    if not gm_save_or_warn() then table.insert(list, i, removed); end
+                    state.modeConfirm = nil; state.lastDefault = nil;
+                    break;
+                end
+                imgui.SameLine();
+                if imgui.Button('CANCEL##gm_mode_cancel_' .. i) then state.modeConfirm = nil; end
+            elseif imgui.Button('DELETE##gm_mode_ask_' .. i) then
+                state.modeConfirm = job .. ':' .. m.name;
+            end
+            imgui.TextColored(dim, ('   Macro:  /gm mode %s     or     /gm mode %s %s'):format(m.name, m.name, m.values[#m.values]));
+        end
+    end
+    imgui.Spacing(); imgui.Separator(); imgui.Spacing();
+    local f = state.modeForm or { name = { '' }, values = { '' } };
+    state.modeForm = f;
+    imgui.TextColored(gold, 'NEW MODE');
+    imgui.PushItemWidth(300);
+    imgui.InputText('Name (letters, digits, - _)##gm_mode_name', f.name, 24);
+    imgui.InputText('Values, separated by commas##gm_mode_values', f.values, 200);
+    imgui.PopItemWidth();
+    imgui.TextColored(dim, 'Example:  Name = Accuracy     Values = Normal, Mid, High');
+    if imgui.Button('ADD MODE##gm_mode_add', { 160, 28 }) then
+        local name = (f.name[1] or ''):match('^%s*(.-)%s*$');
+        local values, seen = {}, {};
+        for part in tostring(f.values[1] or ''):gmatch('[^,]+') do
+            local v = part:match('^%s*(.-)%s*$');
+            if v ~= '' and #v <= 32 and not seen[v:lower()] then seen[v:lower()] = true; values[#values + 1] = v; end
+        end
+        if name == '' or #name > 24 or not name:match('^[%w_%-]+$') then
+            state.status = 'Mode name: 1-24 letters, digits, - or _ (no spaces).';
+        elseif #values < 2 or #values > 12 then
+            state.status = 'A mode needs 2 to 12 different values.';
+        elseif state.modeFind(job, name) then
+            state.status = 'A mode with this name already exists.';
+        elseif #list >= 20 then
+            state.status = 'At most 20 modes per job.';
+        else
+            if type(state.defaults[job]) ~= 'table' then state.defaults[job] = {}; end
+            local cfg = state.defaults[job];
+            if type(cfg.Modes) ~= 'table' then cfg.Modes = {}; end
+            cfg.Modes[#cfg.Modes + 1] = { name = name, values = values };
+            if gm_save_or_warn() then
+                state.status = 'Mode ' .. name .. ' created.';
+                f.name[1], f.values[1] = '', '';
+            else
+                cfg.Modes[#cfg.Modes] = nil;
+            end
+        end
+    end
+    local active = state.modesText(job);
+    if active ~= '' then imgui.Spacing(); imgui.TextColored(good, 'Now: ' .. active); end
+end
+
+-- v1.7.0: a rule matches when ALL its conditions are true, or ANY of them with logic = 'any'.
+function state.ruleMatch(rule, live)
+    local checks = state.condChecks(rule.cond, live);
+    if rule.logic == 'any' and #checks > 0 then
+        for _, c in ipairs(checks) do if c.ok then return true; end end
+        return false;
+    end
+    for _, c in ipairs(checks) do if not c.ok then return false; end end
+    return true;
+end
+
+-- Moon phase and percent, same 84-day cycle as LuAshitacast's tables.
+function state.moon()
+    local raw = state.memTime();
+    local day = raw and math.floor(raw / 3456) or math.floor((os.time() - 1009810800) * 25 / 86400);
+    local i = (day + 26) % 84;
+    local pct = math.floor(math.abs(i - 42) * 100 / 42 + 0.5);
+    local phase;
+    if i <= 2 or i >= 80 then phase = 'Full Moon';
+    elseif i <= 16 then phase = 'Waning Gibbous';
+    elseif i <= 24 then phase = 'Last Quarter';
+    elseif i <= 37 then phase = 'Waning Crescent';
+    elseif i <= 44 then phase = 'New Moon';
+    elseif i <= 57 then phase = 'Waxing Crescent';
+    elseif i <= 65 then phase = 'First Quarter';
+    else phase = 'Waxing Gibbous'; end
+    return phase, pct;
+end
+
+-- How often a buff is active right now (e.g. runes: Ignis x3).
+function state.buffCount(want)
+    want = tostring(want or ''):lower():match('^%s*(.-)%s*$');
+    local wantId = tonumber(want);
+    local ok, n = pcall(function()
+        local player = AshitaCore:GetMemoryManager():GetPlayer();
+        local buffs = player:GetBuffs();
+        local ids = {};
+        if type(buffs) == 'table' then
+            for _, v in pairs(buffs) do ids[#ids + 1] = tonumber(v); end
+        else
+            for slot = 0, 31 do
+                local good, v = pcall(function() return buffs[slot]; end);
+                if good then ids[#ids + 1] = tonumber(v); end
+            end
+        end
+        local count = 0;
+        for _, id in ipairs(ids) do
+            if id and id > 0 and id ~= 255 and id < 65535 then
+                if wantId and id == wantId then count = count + 1;
+                elseif not wantId then
+                    local nm = resources:GetString('buffs.names', id);
+                    if type(nm) == 'string' and nm:lower() == want then count = count + 1; end
+                end
+            end
+        end
+        return count;
+    end);
+    if ok then return n; end
+    return nil;
+end
+
+function state.condMatch(cond, live)
+    for _, check in ipairs(state.condChecks(cond, live)) do
+        if not check.ok then return false; end
+    end
+    return true;
+end
+
+function state.condText(cond)
+    local parts = {};
+    for _, check in ipairs(state.condChecks(cond, {})) do parts[#parts + 1] = check.label; end
+    return #parts > 0 and table.concat(parts, ', ') or 'always';
+end
+
+-- Best matching situation rule. `accept(rule)` decides whether the trigger and
+-- name fit. Highest priority wins, then more conditions, then a specific name.
+function state.pickSituation(job, accept)
+    local cfg = state.defaults[job];
+    local list = type(cfg) == 'table' and cfg.Situations or nil;
+    if type(list) ~= 'table' then return nil; end
+    local live = state.liveValues();
+    local best, bestScore;
+    for _, rule in ipairs(list) do
+        if type(rule) == 'table' and rule.enabled ~= false and type(rule.set) == 'string'
+            and state.sets[rule.set] and accept(rule) and state.ruleMatch(rule, live) then
+            local n = 0;
+            for _, v in pairs(type(rule.cond) == 'table' and rule.cond or {}) do
+                if v ~= 'Any' and v ~= '' then n = n + 1; end
+            end
+            local named = type(rule.name) == 'string' and rule.name ~= '' and rule.name ~= '*';
+            local score = (tonumber(rule.priority) or 0) * 1000 + n * 10 + (named and 5 or 0);
+            if not bestScore or score > bestScore then best, bestScore = rule, score; end
+        end
+    end
+    if not best then return nil; end
+    return { set = best.set, situation = true, enabled = true, job = job, trigger = best.trigger, name = best.name,
+        late = best.late == true, interim = best.interim };
+end
+
+function state.situationForState(job, combat)
+    return state.pickSituation(job, function(rule)
+        return rule.trigger == combat or rule.trigger == 'Any state';
+    end);
+end
+
+function state.situationForAction(job, kind, name, phase, group)
+    local trigger = kind == 'Spell' and ('Spell ' .. tostring(phase or 'Precast')) or kind;
+    if kind == 'Ranged' then trigger = phase == 'Midcast' and 'Ranged Midshot' or 'Ranged Preshot'; end
+    local lname = type(name) == 'string' and name:lower() or '';
+    local lgroup = type(group) == 'string' and group:lower() or nil;
+    return state.pickSituation(job, function(rule)
+        if rule.trigger ~= trigger then return false; end
+        local rn = type(rule.name) == 'string' and rule.name:lower() or '';
+        return rn == '' or rn == '*' or rn == lname or (lgroup ~= nil and rn == lgroup);
+    end);
+end
+
+function state.envText(live)
+    live = live or state.liveValues(true);
+    local d, h = state.vana();
+    return ('Weather: %s   |   Day: %s (%02d:00 Vana\'diel, %s)\nHP %s%%   MP %s%%   TP %s   |   Subjob: %s   |   Pet: %s\nZone: %s   |   Target: %s'):format(
+        state.weatherText(), state.dayNames[d], h, tostring(state.clockSource or '?'),
+        tostring(live.hp or '?'), tostring(live.mp or '?'), tostring(live.tp or '?'),
+        tostring(live.subjob or '?'), live.pet == nil and '?' or (live.pet and 'yes' or 'no'),
+        tostring(live.zone or '?'), tostring(live.target or '-'));
+end
+-- END-LOGIC
+
+function state.sitReset()
+    state.sitForm = { index = nil, trigger = 'Engaged', name = { '' }, set = '', priority = { '0' },
+        weather = 'Any', day = 'Any', tod = 'Any', subjob = 'Any', pet = 'Any',
+        hpBelow = { '' }, hpAbove = { '' }, mpBelow = { '' }, mpAbove = { '' }, tpBelow = { '' }, tpAbove = { '' },
+        zone = { '' }, target = { '' },
+        elem = 'Any', mode = 'Any', buff = { '' }, nobuff = { '' },
+        thpBelow = { '' }, thpAbove = { '' }, distBelow = { '' }, distAbove = { '' }, lvlBelow = { '' },
+        moonPhase = 'Any', actTarget = 'Any', moonBelow = { '' }, moonAbove = { '' }, hourFrom = { '' }, hourTo = { '' },
+        mppAfterBelow = { '' }, countMin = { '' }, partyBelow = { '' }, partyAbove = { '' },
+        petHpBelow = { '' }, petHpAbove = { '' }, petTpAbove = { '' }, weapon = { '' }, countBuff = { '' },
+        anyLogic = { false }, late = { false }, interim = '', shown = {} };
+end
+state.sitNumberKeys = { 'hpBelow', 'hpAbove', 'mpBelow', 'mpAbove', 'tpBelow', 'tpAbove',
+    'thpBelow', 'thpAbove', 'distBelow', 'distAbove', 'lvlBelow',
+    'moonBelow', 'moonAbove', 'hourFrom', 'hourTo', 'mppAfterBelow', 'countMin', 'partyBelow', 'partyAbove',
+    'petHpBelow', 'petHpAbove', 'petTpAbove' };
+state.sitChoiceKeys = { 'weather', 'day', 'tod', 'subjob', 'pet', 'elem', 'mode', 'moonPhase', 'actTarget' };
+state.sitTextKeys = { 'zone', 'target', 'buff', 'nobuff', 'weapon', 'countBuff' };
+state.moonOptions = { 'Any', 'New Moon', 'Waxing Crescent', 'First Quarter', 'Waxing Gibbous', 'Full Moon',
+    'Waning Gibbous', 'Last Quarter', 'Waning Crescent' };
+state.actTargetOptions = { 'Any', 'Self', 'Ally / player', 'Enemy / NPC' };
+
+function state.sitLoad(index, rule)
+    state.sitReset();
+    local f, c = state.sitForm, type(rule.cond) == 'table' and rule.cond or {};
+    f.index, f.trigger, f.set = index, rule.trigger, rule.set;
+    f.name[1] = rule.name or '';
+    f.priority[1] = tostring(rule.priority or 0);
+    for _, key in ipairs(state.sitChoiceKeys) do f[key] = c[key] or 'Any'; end
+    for _, key in ipairs(state.sitNumberKeys) do
+        f[key][1] = c[key] ~= nil and tostring(c[key]) or '';
+    end
+    for _, key in ipairs(state.sitTextKeys) do f[key][1] = c[key] or ''; end
+    f.anyLogic[1] = rule.logic == 'any';
+    f.late[1] = rule.late == true;
+    f.interim = rule.interim or '';
+    -- v2.0.0: show exactly the conditions this rule uses.
+    for _, cc in ipairs(state.sitCatalog) do
+        local used = false;
+        for _, k in ipairs(cc.keys) do if c[k] ~= nil and c[k] ~= 'Any' and c[k] ~= '' then used = true; end end
+        if used then f.shown[#f.shown + 1] = cc.id; end
+    end
+end
+
+function state.sitBuild()
+    local f = state.sitForm;
+    if f.set == '' or not state.sets[f.set] then return nil, 'Choose a set first.'; end
+    local rule = { trigger = f.trigger, set = f.set, enabled = true, cond = {} };
+    local isAction = f.trigger:find('^Weaponskill') or f.trigger:find('^Job') or f.trigger:find('^Pet') or f.trigger:find('^Spell')
+        or f.trigger:find('^Ranged') or f.trigger:find('^Item');
+    local name = (f.name[1] or ''):match('^%s*(.-)%s*$');
+    if f.trigger:find('^Ranged') then name = ''; end
+    if isAction then rule.name = name ~= '' and name or '*'; end
+    local prio = (f.priority[1] or ''):match('^%s*(.-)%s*$');
+    rule.priority = prio == '' and 0 or tonumber(prio);
+    if not rule.priority then return nil, 'Priority must be a number.'; end
+    for _, key in ipairs(state.sitChoiceKeys) do
+        if f[key] ~= 'Any' then rule.cond[key] = f[key]; end
+    end
+    for _, key in ipairs(state.sitNumberKeys) do
+        local text = (f[key][1] or ''):match('^%s*(.-)%s*$');
+        if text ~= '' then
+            local n = tonumber(text);
+            if not n then return nil, key .. ' must be a number.'; end
+            rule.cond[key] = n;
+        end
+    end
+    for _, key in ipairs(state.sitTextKeys) do
+        local text = (f[key][1] or ''):match('^%s*(.-)%s*$');
+        if text ~= '' then rule.cond[key] = text:sub(1, 60); end
+    end
+    for _, key in ipairs({ 'hourFrom', 'hourTo' }) do
+        local v = rule.cond[key];
+        if v ~= nil and (v < 0 or v > 24 or v ~= math.floor(v)) then return nil, 'Hours must be whole numbers from 0 to 24.'; end
+    end
+    if rule.cond.countMin ~= nil and not rule.cond.countBuff then return nil, 'Enter the buff name for "Buff stacks".'; end
+    if f.anyLogic[1] then rule.logic = 'any'; end
+    if f.trigger == 'Spell Midcast' and f.late[1] then
+        rule.late = true;
+        if f.interim ~= '' and state.sets[f.interim] then rule.interim = f.interim; end
+    end
+    return rule;
+end
+
+function state.pick(label, current, options)
+    local picked;
+    if imgui.BeginCombo(label, current) then
+        for _, option in ipairs(options) do
+            if imgui.Selectable(option, option == current) then picked = option; end
+        end
+        imgui.EndCombo();
+    end
+    return picked;
+end
+
+-- v2.0.0 SITUATIONS -----------------------------------------------------------------
+-- Conditions are added one by one from groups; only added ones are shown.
+state.sitCatalog = {
+    { id = 'hpBelow', group = 'Me', label = 'My HP % below', keys = { 'hpBelow' }, kind = 'num' },
+    { id = 'hpAbove', group = 'Me', label = 'My HP % above', keys = { 'hpAbove' }, kind = 'num' },
+    { id = 'mpBelow', group = 'Me', label = 'My MP % below', keys = { 'mpBelow' }, kind = 'num' },
+    { id = 'mpAbove', group = 'Me', label = 'My MP % above', keys = { 'mpAbove' }, kind = 'num' },
+    { id = 'tpBelow', group = 'Me', label = 'My TP below', keys = { 'tpBelow' }, kind = 'num' },
+    { id = 'tpAbove', group = 'Me', label = 'My TP above', keys = { 'tpAbove' }, kind = 'num' },
+    { id = 'mppAfterBelow', group = 'Me', label = 'MP % after this spell below', keys = { 'mppAfterBelow' }, kind = 'num' },
+    { id = 'lvlBelow', group = 'Me', label = 'My level below (sync)', keys = { 'lvlBelow' }, kind = 'num' },
+    { id = 'subjob', group = 'Me', label = 'My subjob is', keys = { 'subjob' }, kind = 'choice' },
+    { id = 'buff', group = 'Me', label = 'Buff active', keys = { 'buff' }, kind = 'text' },
+    { id = 'nobuff', group = 'Me', label = 'Buff missing', keys = { 'nobuff' }, kind = 'text' },
+    { id = 'countBuff', group = 'Me', label = 'Buff stacks', keys = { 'countBuff', 'countMin' }, kind = 'stacks' },
+    { id = 'weapon', group = 'Me', label = 'Main weapon contains', keys = { 'weapon' }, kind = 'text' },
+    { id = 'thpBelow', group = 'Target', label = 'Target HP % below', keys = { 'thpBelow' }, kind = 'num' },
+    { id = 'thpAbove', group = 'Target', label = 'Target HP % above', keys = { 'thpAbove' }, kind = 'num' },
+    { id = 'distBelow', group = 'Target', label = 'Distance below', keys = { 'distBelow' }, kind = 'num' },
+    { id = 'distAbove', group = 'Target', label = 'Distance above', keys = { 'distAbove' }, kind = 'num' },
+    { id = 'target', group = 'Target', label = 'Target name contains', keys = { 'target' }, kind = 'text' },
+    { id = 'actTarget', group = 'Target', label = 'Action is used on', keys = { 'actTarget' }, kind = 'choice' },
+    { id = 'weather', group = 'Weather & Day', label = 'Weather is', keys = { 'weather' }, kind = 'weather' },
+    { id = 'day', group = 'Weather & Day', label = 'Day is', keys = { 'day' }, kind = 'choice' },
+    { id = 'elem', group = 'Weather & Day', label = 'Spell element matches', keys = { 'elem' }, kind = 'choice' },
+    { id = 'tod', group = 'Time & Moon', label = 'Time of day', keys = { 'tod' }, kind = 'choice' },
+    { id = 'hours', group = 'Time & Moon', label = 'Vana\'diel hours', keys = { 'hourFrom', 'hourTo' }, kind = 'hours' },
+    { id = 'moonPhase', group = 'Time & Moon', label = 'Moon phase is', keys = { 'moonPhase' }, kind = 'choice' },
+    { id = 'moonBelow', group = 'Time & Moon', label = 'Moon % below', keys = { 'moonBelow' }, kind = 'num' },
+    { id = 'moonAbove', group = 'Time & Moon', label = 'Moon % above', keys = { 'moonAbove' }, kind = 'num' },
+    { id = 'pet', group = 'Pet', label = 'Pet is', keys = { 'pet' }, kind = 'choice' },
+    { id = 'petHpBelow', group = 'Pet', label = 'Pet HP % below', keys = { 'petHpBelow' }, kind = 'num' },
+    { id = 'petHpAbove', group = 'Pet', label = 'Pet HP % above', keys = { 'petHpAbove' }, kind = 'num' },
+    { id = 'petTpAbove', group = 'Pet', label = 'Pet TP above', keys = { 'petTpAbove' }, kind = 'num' },
+    { id = 'partyBelow', group = 'Party & Zone', label = 'Party members below', keys = { 'partyBelow' }, kind = 'num' },
+    { id = 'partyAbove', group = 'Party & Zone', label = 'Party members above', keys = { 'partyAbove' }, kind = 'num' },
+    { id = 'zone', group = 'Party & Zone', label = 'Zone name contains', keys = { 'zone' }, kind = 'text' },
+    { id = 'mode', group = 'Mode', label = 'Mode is', keys = { 'mode' }, kind = 'choice' },
+};
+state.sitGroups = { 'Me', 'Target', 'Weather & Day', 'Time & Moon', 'Pet', 'Party & Zone', 'Mode' };
+state.sitTriggerText = {
+    ['Idle'] = 'When I am Idle', ['Engaged'] = 'When I am Engaged', ['Resting'] = 'When I am Resting', ['Any state'] = 'Any time',
+    ['Weaponskill'] = 'When I use the weaponskill', ['Job Ability'] = 'When I use the ability', ['Pet Ability'] = 'When I give the pet command',
+    ['Spell Precast'] = 'When I start casting', ['Spell Midcast'] = 'While I cast', ['Ranged Preshot'] = 'When I start a ranged attack',
+    ['Ranged Midshot'] = 'While my ranged attack flies', ['Item'] = 'When I use the item', ['Pet Action'] = 'When my pet uses',
+};
+
+function state.sitChoiceOptions(key, job)
+    if key == 'subjob' then
+        local list = { 'Any' };
+        for k = 2, #jobs do list[#list + 1] = jobs[k]; end
+        return list;
+    end
+    if key == 'mode' then return state.modeChoices(job); end
+    return ({ weather = state.weatherOptions, day = state.dayOptions, tod = state.todOptions, pet = state.petOptions,
+        elem = state.elemOptions, moonPhase = state.moonOptions, actTarget = state.actTargetOptions })[key] or { 'Any' };
+end
+
+-- The rule as short lines of a sentence.
+function state.sitSentence(rule)
+    local when = state.sitTriggerText[rule.trigger] or ('When ' .. tostring(rule.trigger));
+    if rule.name and rule.name ~= '' then when = when .. ' ' .. (rule.name == '*' and 'anything' or ('"' .. rule.name .. '"')); end
+    local lines = { when };
+    local checks = state.condChecks(rule.cond);
+    for i, c in ipairs(checks) do
+        lines[#lines + 1] = ((i == 1) and 'and ' or (rule.logic == 'any' and 'or ' or 'and ')) .. c.label;
+    end
+    lines[#lines + 1] = 'wear ' .. tostring(rule.set) .. (rule.late and ' (late midcast)' or '');
+    return lines;
+end
+
+function state.sitImportance(prio)
+    prio = tonumber(prio) or 0;
+    if prio == -10 then return 'Low'; elseif prio == 0 then return 'Normal'; elseif prio == 10 then return 'High'; end
+    return nil;
+end
+
+function state.drawSitCondition(cc, f, job, live, width)
+    local dim, good, bad = { 0.62, 0.72, 0.84, 1.0 }, { 0.44, 0.82, 0.48, 1.0 }, { 0.91, 0.47, 0.44, 1.0 };
+    imgui.Text(cc.label);
+    imgui.SameLine(230);
+    local inputW = math.max(120, width - 420);
+    imgui.PushItemWidth(cc.kind == 'num' and 90 or inputW);
+    local k1 = cc.keys[1];
+    if cc.kind == 'weather' then
+        -- v2.0.1: one toggle per element, several at once; "double only" for all of them.
+        imgui.PopItemWidth(); imgui.PushItemWidth(90);
+        imgui.NewLine(); -- buttons get their own line so the row stays narrow
+        local sel, double = state.weatherParse(f.weather);
+        local changed = false;
+        local function tog(label, key, id)
+            imgui.PushStyleColor(21, sel[key] and { 0.54, 0.42, 0.21, 1.0 } or { 0.075, 0.14, 0.23, 1.0 });
+            if imgui.SmallButton(label .. '##gm_sitw_' .. id) then sel[key] = not sel[key]; changed = true; end
+            imgui.PopStyleColor(1);
+        end
+        for i, e in ipairs(state.weatherElements) do
+            if i > 1 then imgui.SameLine(); end
+            tog(e, e, e);
+        end
+        imgui.SameLine();
+        tog('None', 'Clear', 'clear');
+        imgui.SameLine();
+        local d = { double };
+        if imgui.Checkbox('double only##gm_sitw_double', d) then double = d[1]; changed = true; end
+        if changed then f.weather = state.weatherBuild(sel, double); end
+    elseif cc.kind == 'choice' then
+        local opts = state.sitChoiceOptions(k1, job);
+        if imgui.BeginCombo('##gm_sitc_' .. cc.id, f[k1]) then
+            for _, o in ipairs(opts) do
+                if o ~= 'Any' and imgui.Selectable(o .. '##gm_sitc_' .. cc.id .. o, o == f[k1]) then f[k1] = o; end
+            end
+            imgui.EndCombo();
+        end
+    elseif cc.kind == 'stacks' then
+        imgui.PopItemWidth(); imgui.PushItemWidth(math.max(100, inputW - 120));
+        imgui.InputText('##gm_sitc_cb', f.countBuff, 64);
+        imgui.SameLine(); imgui.Text('at least'); imgui.SameLine();
+        imgui.PopItemWidth(); imgui.PushItemWidth(60);
+        imgui.InputText('##gm_sitc_cm', f.countMin, 8);
+    elseif cc.kind == 'hours' then
+        imgui.PopItemWidth(); imgui.PushItemWidth(60);
+        imgui.Text('from'); imgui.SameLine();
+        imgui.InputText('##gm_sitc_hf', f.hourFrom, 8);
+        imgui.SameLine(); imgui.Text('to'); imgui.SameLine();
+        imgui.InputText('##gm_sitc_ht', f.hourTo, 8);
+    else
+        imgui.InputText('##gm_sitc_' .. cc.id, f[k1], cc.kind == 'num' and 8 or 64);
+    end
+    imgui.PopItemWidth();
+    -- Live check for just this condition
+    local cond = {};
+    for _, k in ipairs(cc.keys) do
+        local v = f[k];
+        if type(v) == 'table' then v = (v[1] or ''):match('^%s*(.-)%s*$'); end
+        if v ~= nil and v ~= '' and v ~= 'Any' then
+            if state.sitNumberKeysSet[k] then v = tonumber(v); end
+            cond[k] = v;
+        end
+    end
+    local checks = state.condChecks(cond, live);
+    imgui.SameLine(width - 175);
+    if #checks == 0 then
+        imgui.TextColored(dim, 'enter a value');
+    else
+        local ok = true;
+        for _, c in ipairs(checks) do if not c.ok then ok = false; end end
+        local now = checks[1].now or '';
+        if #now > 12 then now = now:sub(1, 11) .. '.'; end
+        imgui.TextColored(ok and good or bad, ('now %s %s'):format(now, ok and 'yes' or 'no'));
+    end
+    imgui.SameLine(width - 40);
+    if imgui.SmallButton('X##gm_sitc_del_' .. cc.id) then
+        for _, k in ipairs(cc.keys) do
+            if type(f[k]) == 'table' then f[k][1] = ''; else f[k] = 'Any'; end
+        end
+        for i, id in ipairs(f.shown) do if id == cc.id then table.remove(f.shown, i); break; end end
+    end
+end
+
+function state.drawSituations()
+    local gold, dim, good, bad, white = { 0.96, 0.79, 0.49, 1.0 }, { 0.62, 0.72, 0.84, 1.0 }, { 0.44, 0.82, 0.48, 1.0 },
+        { 0.91, 0.47, 0.44, 1.0 }, { 0.87, 0.91, 0.95, 1.0 };
+    local job = current_job();
+    if job == 'Unknown' then imgui.Text('Waiting for main job detection.'); return; end
+    if not state.sitForm then state.sitReset(); end
+    local f = state.sitForm;
+    f.shown = f.shown or {};
+    local live = state.liveValues(true);
+    if not state.sitNumberKeysSet then
+        state.sitNumberKeysSet = {};
+        for _, k in ipairs(state.sitNumberKeys) do state.sitNumberKeysSet[k] = true; end
+    end
+    imgui.TextColored(dim, 'Now: ' .. state.envText(live));
+    imgui.Spacing();
+
+    local cfg = state.defaults[job];
+    local list = type(cfg) == 'table' and type(cfg.Situations) == 'table' and cfg.Situations or {};
+    local avail = imgui.GetContentRegionAvail();
+    local aw = tonumber(type(avail) == 'table' and (avail.x or avail[1]) or avail) or 1100;
+    local leftW = math.max(320, math.min(440, math.floor(aw * 0.36)));
+
+    -- Left: my situations as sentences --------------------------------------
+    imgui.BeginChild('gm_sit_list', { leftW, 0 }, ImGuiChildFlags_Borders);
+    imgui.TextColored(gold, 'MY SITUATIONS');
+    imgui.SameLine(leftW - 80);
+    if imgui.Button('+ NEW##gm_sit_new', { 64, 0 }) then state.sitReset(); state.sitForm.trigger = 'Idle'; end
+    imgui.TextColored(dim, 'The most important one wins when several match.');
+    imgui.Spacing();
+    if #list == 0 then imgui.TextColored(dim, 'No situations yet. Build one on the right.'); end
+    local act = state.situationForState(job, combat_state() or 'Idle');
+    for i, rule in ipairs(list) do
+        local matches = state.ruleMatch(rule, live);
+        local lines = state.sitSentence(rule);
+        local editing = f.index == i;
+        local off = rule.enabled == false;
+        imgui.PushStyleColor(3, editing and { 0.17, 0.13, 0.06, 1.0 } or (not off and act == rule) and { 0.07, 0.19, 0.12, 1.0 } or { 0.04, 0.09, 0.16, 1.0 }); -- ChildBg
+        imgui.BeginChild('gm_sit_card_' .. i, { 0, 34 + 18 * #lines }, ImGuiChildFlags_Borders);
+        local en = { not off };
+        if imgui.Checkbox('##gm_sit_en_' .. i, en) then
+            rule.enabled = en[1];
+            if not gm_save_or_warn() then rule.enabled = not en[1]; end
+            state.lastDefault = nil;
+        end
+        imgui.SameLine();
+        local tag = off and 'OFF' or editing and 'EDITING' or (matches and 'MATCHES NOW' or 'waiting');
+        imgui.TextColored(off and dim or editing and gold or (matches and good or dim), tag);
+        imgui.SameLine();
+        imgui.TextColored(dim, '  ' .. (state.sitImportance(rule.priority) or ('priority ' .. tostring(rule.priority or 0))));
+        imgui.SameLine(leftW - 70);
+        if imgui.SmallButton('Edit##gm_sit_edit_' .. i) then state.sitLoad(i, rule); state.sitConfirmDelete = nil; end
+        for li, line in ipairs(lines) do
+            imgui.TextColored(off and dim or (li == #lines and gold or (li == 1 and white or dim)), line);
+        end
+        imgui.EndChild();
+        imgui.PopStyleColor(1);
+    end
+    imgui.EndChild();
+    imgui.SameLine();
+
+    -- Right: builder ----------------------------------------------------------
+    imgui.BeginChild('gm_sit_edit', { 0, 0 }, ImGuiChildFlags_Borders);
+    local rw = math.max(420, aw - leftW - 30);
+    imgui.TextColored(gold, f.index and ('EDIT SITUATION ' .. f.index) or 'NEW SITUATION');
+    imgui.Spacing();
+    local function step(n, title, hint)
+        imgui.TextColored(gold, ('%d  %s'):format(n, title));
+        if hint then imgui.SameLine(); imgui.TextColored(dim, '   ' .. hint); end
+    end
+    local function choice_button(label, on, id)
+        imgui.PushStyleColor(21, on and { 0.54, 0.42, 0.21, 1.0 } or { 0.075, 0.14, 0.23, 1.0 });
+        local c = imgui.Button(label .. '##' .. id);
+        imgui.PopStyleColor(1);
+        return c;
+    end
+
+    step(1, 'WHEN');
+    for i, t in ipairs({ 'Idle', 'Engaged', 'Resting', 'Any state' }) do
+        if i > 1 then imgui.SameLine(); end
+        if choice_button(t, f.trigger == t, 'gm_sit_tr_' .. t) then f.trigger = t; end
+    end
+    for i, t in ipairs({ { 'Weaponskill', 'Weaponskill' }, { 'Job Ability', 'Ability' }, { 'Spell Precast', 'Spell start' }, { 'Spell Midcast', 'Spell midcast' } }) do
+        if i > 1 then imgui.SameLine(); end
+        if choice_button(t[2], f.trigger == t[1], 'gm_sit_tr_' .. t[1]) then f.trigger = t[1]; end
+    end
+    imgui.SameLine();
+    imgui.PushItemWidth(170);
+    local more = { 'Pet Ability', 'Pet Action', 'Ranged Preshot', 'Ranged Midshot', 'Item' };
+    local isMore = false;
+    for _, t in ipairs(more) do if t == f.trigger then isMore = true; end end
+    if imgui.BeginCombo('##gm_sit_tr_more', isMore and f.trigger or 'More...') then
+        for _, t in ipairs(more) do
+            if imgui.Selectable(t .. '##gm_sit_trm_' .. t, t == f.trigger) then f.trigger = t; end
+        end
+        imgui.EndCombo();
+    end
+    imgui.PopItemWidth();
+    local isAction = f.trigger:find('^Weaponskill') or f.trigger:find('^Job') or f.trigger:find('^Pet') or f.trigger:find('^Spell')
+        or f.trigger:find('^Item');
+    if isAction then
+        imgui.Text('Which one'); imgui.SameLine(110);
+        imgui.PushItemWidth(260);
+        imgui.InputText('##gm_sit_name', f.name, 128);
+        imgui.PopItemWidth();
+        imgui.SameLine();
+        imgui.TextColored(dim, f.trigger:find('^Spell') and 'empty = all, a spell or a group ("Elemental Magic")'
+            or (f.trigger == 'Pet Action' and 'empty = all, e.g. "Predator Claws"' or 'empty = all, exact name'));
+    end
+    imgui.Spacing(); imgui.Separator(); imgui.Spacing();
+
+    step(2, 'AND ALSO', 'only the conditions you add are checked');
+    local shownSet = {};
+    for _, id in ipairs(f.shown) do shownSet[id] = true; end
+    if #f.shown == 0 then imgui.TextColored(dim, 'No extra condition: the rule applies every time step 1 happens.'); end
+    for _, id in ipairs(f.shown) do
+        for _, cc in ipairs(state.sitCatalog) do
+            if cc.id == id then state.drawSitCondition(cc, f, job, live, rw); break; end
+        end
+    end
+    imgui.TextColored(dim, '+ Add:');
+    for gi, g in ipairs(state.sitGroups) do
+        if gi ~= 1 and gi ~= 5 then imgui.SameLine(); end
+        imgui.PushItemWidth(gi == 3 and 150 or 125);
+        if imgui.BeginCombo('##gm_sit_add_' .. gi, '+ ' .. g) then
+            local any = false;
+            for _, cc in ipairs(state.sitCatalog) do
+                if cc.group == g and not shownSet[cc.id] then
+                    any = true;
+                    if imgui.Selectable(cc.label .. '##gm_sit_addc_' .. cc.id) then
+                        f.shown[#f.shown + 1] = cc.id;
+                        if cc.kind == 'choice' then
+                            local opts = state.sitChoiceOptions(cc.keys[1], job);
+                            f[cc.keys[1]] = opts[2] or 'Any';
+                        elseif cc.kind == 'weather' then
+                            f.weather = 'Any';
+                        end
+                    end
+                end
+            end
+            if not any then imgui.TextColored(dim, 'all added'); end
+            imgui.EndCombo();
+        end
+        imgui.PopItemWidth();
+    end
+    if #f.shown > 1 then
+        imgui.Text('Needs');
+        imgui.SameLine();
+        if choice_button('all of them', not f.anyLogic[1], 'gm_sit_all') then f.anyLogic[1] = false; end
+        imgui.SameLine();
+        if choice_button('any one', f.anyLogic[1], 'gm_sit_any') then f.anyLogic[1] = true; end
+    end
+    imgui.Spacing(); imgui.Separator(); imgui.Spacing();
+
+    step(3, 'THEN WEAR');
+    imgui.PushItemWidth(260);
+    local setNames = state.setChoices(job);
+    if imgui.BeginCombo('##gm_sit_set', f.set ~= '' and f.set or '(choose a set)') then
+        for _, n in ipairs(setNames) do
+            if imgui.Selectable(n .. '##gm_sit_set_' .. n, n == f.set) then f.set = n; end
+        end
+        imgui.EndCombo();
+    end
+    imgui.PopItemWidth();
+    imgui.SameLine();
+    imgui.TextColored(dim, '  Importance');
+    local cur = state.sitImportance(f.priority[1]);
+    for _, pr in ipairs({ { 'Low', '-10' }, { 'Normal', '0' }, { 'High', '10' } }) do
+        imgui.SameLine();
+        if choice_button(pr[1], cur == pr[1], 'gm_sit_prio_' .. pr[1]) then f.priority[1] = pr[2]; end
+    end
+    if not cur then imgui.SameLine(); imgui.TextColored(dim, '(custom ' .. tostring(f.priority[1]) .. ')'); end
+    if f.trigger == 'Spell Midcast' then
+        imgui.Checkbox('Swap Midcast just before the spell finishes##gm_sit_late', f.late);
+        if f.late[1] then
+            imgui.SameLine();
+            imgui.PushItemWidth(200);
+            if imgui.BeginCombo('Interim set##gm_sit_interim', f.interim ~= '' and f.interim or '(none)') then
+                if imgui.Selectable('(none)##gm_sit_int_none', f.interim == '') then f.interim = ''; end
+                for _, n in ipairs(setNames) do
+                    if imgui.Selectable(n .. '##gm_sit_int_' .. n, n == f.interim) then f.interim = n; end
+                end
+                imgui.EndCombo();
+            end
+            imgui.PopItemWidth();
+        end
+    end
+    imgui.Spacing(); imgui.Separator(); imgui.Spacing();
+
+    -- Preview sentence and buttons
+    local preview, err = state.sitBuild();
+    if preview then
+        local lines = state.sitSentence(preview);
+        imgui.TextColored(white, '"' .. table.concat(lines, ' ') .. '."');
+        local yes = state.ruleMatch(preview, live);
+        imgui.TextColored(yes and good or dim, 'Conditions right now: ' .. (yes and 'yes' or 'no'));
+    else
+        imgui.TextColored(dim, tostring(err));
+    end
+    imgui.Spacing();
+    imgui.PushStyleColor(21, { 0.79, 0.60, 0.30, 1.0 });
+    imgui.PushStyleColor(0, { 0.02, 0.06, 0.12, 1.0 });
+    local save = imgui.Button((f.index and 'SAVE CHANGES' or 'SAVE SITUATION') .. '##gm_sit_save', { 200, 36 });
+    imgui.PopStyleColor(2);
+    if save then
+        local rule, berr = state.sitBuild();
+        if not rule then
+            state.status = berr;
+        else
+            if type(state.defaults[job]) ~= 'table' then state.defaults[job] = {}; end
+            local c = state.defaults[job];
+            if type(c.Situations) ~= 'table' then c.Situations = {}; end
+            local previous = f.index and c.Situations[f.index] or nil;
+            if previous then rule.enabled = previous.enabled; c.Situations[f.index] = rule;
+            else c.Situations[#c.Situations + 1] = rule; end
+            if gm_save_or_warn() then
+                state.status = 'Situation saved.';
+                state.sitReset(); state.lastDefault = nil;
+            else
+                if previous then c.Situations[f.index] = previous; else c.Situations[#c.Situations] = nil; end
+            end
+        end
+    end
+    imgui.SameLine();
+    if imgui.Button('Cancel##gm_sit_clear', { 110, 36 }) then state.sitReset(); state.sitConfirmDelete = nil; end
+    if f.index and list[f.index] then
+        imgui.SameLine();
+        local confirm = state.sitConfirmDelete == f.index;
+        imgui.PushStyleColor(0, { 0.91, 0.47, 0.44, 1.0 });
+        if imgui.Button((confirm and 'Really delete?' or 'Delete') .. '##gm_sit_del', { 130, 36 }) then
+            if confirm then
+                local idx = f.index;
+                local removed = table.remove(list, idx);
+                if not gm_save_or_warn() then table.insert(list, idx, removed); end
+                state.sitReset(); state.sitConfirmDelete = nil; state.lastDefault = nil;
+            else
+                state.sitConfirmDelete = f.index;
+            end
+        end
+        imgui.PopStyleColor(1);
+    end
+    imgui.EndChild();
+end
+
+-- v1.2.0: layered sets and slot locks -------------------------------------
+-- A set may have a base (set._base): either another set's name or the special
+-- value '@default' (= whatever default set is active right now: Idle / TP /
+-- Resting / buff set). The set then only needs the slots it changes.
+state.locks = state.locks or {};
+if state.equipBatch == nil then state.equipBatch = true; end
+
+-- v1.6.0: RANGED & ITEMS page ------------------------------------------------
+function state.setChoices(job)
+    local names = {};
+    for name, set in pairs(state.sets) do
+        if type(set) == 'table' and ((set._job or 'Any') == 'Any' or (set._job or 'Any') == job) then names[#names + 1] = name; end
+    end
+    table.sort(names);
+    return names;
+end
+
+-- Items in Inventory and Temporary items, for the item picker.
+function state.usableItems()
+    local now = os.clock();
+    local c = state.usableCache;
+    if c and now - c.t < 3 then return c.list; end
+    local list, seen = {}, {};
+    for _, bag in ipairs({ 0, 3 }) do
+        pcall(function()
+            local maximum = inventory:GetContainerCountMax(bag) or 80;
+            for pos = 1, maximum do
+                local item = inventory:GetContainerItem(bag, pos);
+                if item and (item.Count or 0) > 0 and (item.Id or 0) > 0 and item.Id < 65535 then
+                    local res = resources:GetItemById(item.Id);
+                    local n = res and res.Name and (res.Name[1] or res.Name[0]);
+                    if type(n) == 'string' and n ~= '' and not seen[n] then seen[n] = true; list[#list + 1] = n; end
+                end
+            end
+        end);
+    end
+    table.sort(list);
+    state.usableCache = { t = now, list = list };
+    return list;
+end
+
+function state.saveActionRule(rule)
+    local old = {};
+    for i, r in ipairs(state.actions) do old[i] = r; end
+    for i = #state.actions, 1, -1 do
+        local r = state.actions[i];
+        if r.actionType == rule.actionType and type(r.name) == 'string' and r.name:lower() == rule.name:lower()
+            and (r.job or 'Any') == (rule.job or 'Any') and (r.phase or '') == (rule.phase or '') then
+            table.remove(state.actions, i);
+        end
+    end
+    if rule.set ~= '' then state.actions[#state.actions + 1] = rule; end
+    if not gm_save_or_warn() then state.actions = old; return false; end
+    state.lastDefault = nil;
+    return true;
+end
+
+function state.petName()
+    local idx = state.petInfo();
+    if not idx then return nil; end
+    local n;
+    pcall(function() n = AshitaCore:GetMemoryManager():GetEntity():GetName(idx); end);
+    return (type(n) == 'string' and n ~= '') and n or 'Pet';
+end
+
+-- Rules of this page for one job: own-command groups and pet-move rules.
+function state.petPageRules(job)
+    local list = {};
+    for i, r in ipairs(state.actions) do
+        if (r.actionType == 'Pet Action' or ((r.actionType == 'Job Ability' or r.actionType == 'Ability') and r.scope == 'abilityType'))
+            and ((r.job or 'Any') == 'Any' or r.job == job) then
+            list[#list + 1] = { index = i, rule = r };
+        end
+    end
+    table.sort(list, function(a, b)
+        local ka = (a.rule.actionType == 'Pet Action' and '2' or '1') .. (a.rule.name == '*' and '~' or a.rule.name:lower());
+        local kb = (b.rule.actionType == 'Pet Action' and '2' or '1') .. (b.rule.name == '*' and '~' or b.rule.name:lower());
+        return ka < kb;
+    end);
+    return list;
+end
+
+function state.petGroupCombo(label, group, job, width)
+    local current = '';
+    for _, r in ipairs(state.actions) do
+        if (r.actionType == 'Job Ability' or r.actionType == 'Ability') and r.scope == 'abilityType'
+            and r.name == group and (r.job or 'Any') == job then current = r.set or ''; end
+    end
+    imgui.Text(label);
+    imgui.SameLine(210);
+    imgui.PushItemWidth(width);
+    if imgui.BeginCombo('##gm_pet_grp_' .. group, current ~= '' and current or '(none)') then
+        if imgui.Selectable('(none)##gm_pet_grp_none_' .. group, current == '') and current ~= '' then
+            state.saveActionRule({ actionType = 'Job Ability', name = group, scope = 'abilityType', set = '', job = job });
+        end
+        for _, n in ipairs(state.setChoices(job)) do
+            if imgui.Selectable(n .. '##gm_pet_grp_' .. group .. n, n == current) and n ~= current then
+                if state.saveActionRule({ actionType = 'Job Ability', name = group, scope = 'abilityType', set = n, job = job, enabled = true }) then
+                    state.status = group .. ' -> ' .. n;
+                end
+            end
+        end
+        imgui.EndCombo();
+    end
+    imgui.PopItemWidth();
+end
+
+-- v1.8.2: which Idle / Engaged set to wear while a pet is out.
+function state.petDefaultCombo(id, current, job, width, onPick)
+    imgui.PushItemWidth(width);
+    if imgui.BeginCombo('##gm_petdef_' .. id, (current and current ~= '') and current or '(normal set)') then
+        if imgui.Selectable('(normal set)##gm_petdef_none_' .. id, not current or current == '') then onPick(nil); end
+        for _, n in ipairs(state.setChoices(job)) do
+            if imgui.Selectable(n .. '##gm_petdef_' .. id .. '_' .. n, n == current) then onPick(n); end
+        end
+        imgui.EndCombo();
+    end
+    imgui.PopItemWidth();
+end
+
+function state.drawPetDefaults(job, pet)
+    local gold, dim, good = { 0.96, 0.79, 0.49, 1.0 }, { 0.66, 0.72, 0.80, 1.0 }, { 0.44, 0.82, 0.48, 1.0 };
+    if type(state.defaults[job]) ~= 'table' then state.defaults[job] = {}; end
+    local cfg = state.defaults[job];
+    local function store(key, value, sub)
+        local before = sub and (type(cfg.PetIdleBy) == 'table' and cfg.PetIdleBy[sub]) or cfg[key];
+        if sub then
+            cfg.PetIdleBy = type(cfg.PetIdleBy) == 'table' and cfg.PetIdleBy or {};
+            cfg.PetIdleBy[sub] = value;
+            if next(cfg.PetIdleBy) == nil then cfg.PetIdleBy = nil; end
+        else
+            cfg[key] = value;
+        end
+        if gm_save_or_warn() then
+            state.lastDefault = nil;
+            state.status = value and ('Pet out: ' .. (sub or key) .. ' -> ' .. value) or 'Pet out: back to the normal set.';
+        elseif sub then
+            cfg.PetIdleBy = cfg.PetIdleBy or {};
+            cfg.PetIdleBy[sub] = before;
+        else
+            cfg[key] = before;
+        end
+    end
+    local list = {};
+    if type(cfg.PetIdleBy) == 'table' then
+        for k, v in pairs(cfg.PetIdleBy) do list[#list + 1] = { pet = k, set = v }; end
+        table.sort(list, function(a, b) return a.pet < b.pet; end);
+    end
+    local h = 104 + (#list > 0 and (22 * #list + 6) or 0);
+    imgui.BeginChild('gm_pet_defaults', { 0, h }, ImGuiChildFlags_Borders);
+    imgui.TextColored(gold, 'WHILE A PET IS OUT');
+    imgui.SameLine();
+    imgui.TextColored(dim, '  replaces your normal Idle / TP set (e.g. perpetuation gear). Buff sets and Situations still win.');
+    local avail = imgui.GetContentRegionAvail();
+    local aw = tonumber(type(avail) == 'table' and (avail.x or avail[1]) or avail) or 1100;
+    local half = math.floor(aw / 2);
+    local comboW = math.max(150, half - 190);
+    imgui.Text('Idle (any pet)');
+    imgui.SameLine(170);
+    state.petDefaultCombo('idle', cfg.PetIdle, job, comboW, function(v) store('PetIdle', v); end);
+    imgui.SameLine(half);
+    imgui.Text('Engaged (any pet)');
+    imgui.SameLine(half + 170);
+    state.petDefaultCombo('engaged', cfg.PetEngaged, job, comboW, function(v) store('PetEngaged', v); end);
+    if pet then
+        local own = type(cfg.PetIdleBy) == 'table' and cfg.PetIdleBy[pet] or nil;
+        imgui.Text('Idle with ' .. pet);
+        imgui.SameLine(170);
+        state.petDefaultCombo('by_' .. pet, own, job, comboW, function(v) store(nil, v, pet); end);
+        imgui.SameLine(half);
+        imgui.TextColored(dim, own and 'Own set for this pet.' or 'Uses "Idle (any pet)" unless you pick one.');
+    else
+        imgui.TextColored(dim, 'Call a pet to give it its own Idle set (e.g. Carbuncle, Garuda).');
+    end
+    for i, it in ipairs(list) do
+        imgui.TextColored(it.pet == pet and good or dim, ('   %s  ->  %s'):format(it.pet, it.set));
+        imgui.SameLine();
+        if imgui.SmallButton('x##gm_petdef_del_' .. i) then store(nil, nil, it.pet); break; end
+    end
+    imgui.EndChild();
+end
+
+function state.drawPetActions()
+    local gold, dim, good, white = { 0.96, 0.79, 0.49, 1.0 }, { 0.66, 0.72, 0.80, 1.0 }, { 0.44, 0.82, 0.48, 1.0 }, { 1, 1, 1, 1 };
+    local job = current_job();
+    if job == 'Unknown' then imgui.Text('Waiting for main job detection.'); return; end
+    local pa = state.petAction;
+
+    -- Status line
+    imgui.BeginChild('gm_pet_status', { 0, 58 }, ImGuiChildFlags_Borders);
+    local pet = state.petName();
+    imgui.TextColored(pet and good or dim, pet and 'o' or '-');
+    imgui.SameLine();
+    imgui.Text('Pet:');
+    imgui.SameLine();
+    imgui.TextColored(pet and white or dim, pet or 'none out');
+    imgui.SameLine();
+    imgui.TextColored(dim, '  |  Right now:');
+    imgui.SameLine();
+    if pa then
+        local rule = state.findActionRule and state.findActionRule('Pet Action', pa.name, nil, nil);
+        imgui.TextColored(good, pa.name .. (rule and (' -> wearing "' .. tostring(rule.set) .. '"') or ' (no rule)'));
+    else
+        imgui.TextColored(dim, 'no pet move');
+    end
+    imgui.TextColored(dim, 'Last move seen:');
+    imgui.SameLine();
+    imgui.TextColored(white, state.lastPetActionName or '-');
+    imgui.EndChild();
+    imgui.Spacing();
+    state.drawPetDefaults(job, pet);
+    imgui.Spacing();
+
+    local avail = imgui.GetContentRegionAvail();
+    local aw = tonumber(type(avail) == 'table' and (avail.x or avail[1]) or avail) or 1100;
+    local leftW = math.max(380, math.min(460, math.floor(aw * 0.4)));
+    local f = state.petForm or { name = { '' }, set = '', job = job, all = true };
+    state.petForm = f;
+
+    -- Left column ------------------------------------------------------------
+    imgui.BeginChild('gm_pet_left', { leftW, 430 }, ImGuiChildFlags_None);
+    imgui.BeginChild('gm_pet_card1', { 0, 132 }, ImGuiChildFlags_Borders);
+    imgui.TextColored(gold, '1   WHEN YOU USE THE COMMAND');
+    imgui.TextColored(dim, 'Delay gear: on for a moment when you press it.');
+    local comboW = math.max(140, leftW - 240);
+    if job == 'SMN' then
+        state.petGroupCombo('All Blood Pacts: Rage', 'Blood Pact: Rage', job, comboW);
+        state.petGroupCombo('All Blood Pacts: Ward', 'Blood Pact: Ward', job, comboW);
+    elseif job == 'BST' then
+        state.petGroupCombo('All Ready moves', 'Ready', job, comboW);
+    else
+        imgui.TextWrapped('For SMN (Blood Pacts) and BST (Ready). Other pet commands, e.g. maneuvers: SPELLS & ABILITIES.');
+    end
+    imgui.EndChild();
+    imgui.Spacing();
+
+    imgui.BeginChild('gm_pet_card2', { 0, 280 }, ImGuiChildFlags_Borders);
+    -- The rule being edited is kept by reference, so other changes cannot shift it.
+    local editIndex;
+    if state.petEdit then
+        for i, r in ipairs(state.actions) do if r == state.petEdit then editIndex = i; end end
+        if not editIndex then state.petEdit = nil; end
+    end
+    local editing = editIndex ~= nil;
+    imgui.TextColored(gold, editing and '2   EDIT RULE' or '2   WHILE THE PET PERFORMS THE MOVE');
+    local function mode_button(label, on)
+        imgui.PushStyleColor(21, on and { 0.54, 0.42, 0.21, 1.0 } or { 0.075, 0.14, 0.23, 1.0 });
+        local c = imgui.Button(label, { math.floor((leftW - 34) / 2), 30 });
+        imgui.PopStyleColor(1);
+        return c;
+    end
+    if mode_button('All moves##gm_pet_mode_all', f.all) then f.all = true; end
+    imgui.SameLine();
+    if mode_button('One move##gm_pet_mode_one', not f.all) then f.all = false; end
+    local fieldW = math.max(140, leftW - 150);
+    if not f.all then
+        imgui.Text('Move'); imgui.SameLine(110);
+        imgui.PushItemWidth(fieldW - 60);
+        imgui.InputText('##gm_pet_name', f.name, 96);
+        imgui.PopItemWidth();
+        imgui.SameLine();
+        if imgui.Button('Last##gm_pet_last', { 52, 0 }) then
+            if state.lastPetActionName then f.name[1] = state.lastPetActionName;
+            else state.status = 'No pet move seen yet: let your pet use one move first.'; end
+        end
+    end
+    imgui.Text('Wear set'); imgui.SameLine(110);
+    imgui.PushItemWidth(fieldW);
+    if imgui.BeginCombo('##gm_pet_set', f.set ~= '' and f.set or '(choose)') then
+        for _, n in ipairs(state.setChoices(job)) do
+            if imgui.Selectable(n .. '##gm_pet_set_' .. n, n == f.set) then f.set = n; end
+        end
+        imgui.EndCombo();
+    end
+    imgui.Text('For job'); imgui.SameLine(110);
+    if imgui.BeginCombo('##gm_pet_job', f.job == 'Any' and 'All jobs' or (f.job .. ' only')) then
+        for _, j in ipairs({ job, 'Any' }) do
+            if imgui.Selectable((j == 'Any' and 'All jobs' or (j .. ' only')) .. '##gm_pet_job_' .. j, j == f.job) then f.job = j; end
+        end
+        imgui.EndCombo();
+    end
+    imgui.PopItemWidth();
+    imgui.Spacing();
+    local n = (f.name[1] or ''):match('^%s*(.-)%s*$');
+    local function save_form()
+        if f.set == '' or not state.sets[f.set] then state.status = 'Choose a set for the pet rule.'; return false; end
+        if not f.all and n == '' then state.status = 'Type the move name, or press Last.'; return false; end
+        return state.saveActionRule({ actionType = 'Pet Action', name = f.all and '*' or n, scope = f.all and 'all' or nil,
+            set = f.set, job = f.job, enabled = true });
+    end
+    if editing then
+        if imgui.Button('SAVE CHANGES##gm_pet_save', { 150, 34 }) then
+            local old = state.petEdit;
+            local idx = editIndex;
+            table.remove(state.actions, idx);
+            if save_form() then
+                state.status = 'Pet rule changed.';
+                state.petEdit, state.petForm = nil, nil;
+            else
+                table.insert(state.actions, idx, old);
+            end
+        end
+        imgui.SameLine();
+        if imgui.Button('REMOVE##gm_pet_del', { 100, 34 }) then
+            local removed = table.remove(state.actions, editIndex);
+            if gm_save_or_warn() then
+                state.status = 'Pet rule removed.';
+                state.petEdit, state.petForm, state.lastDefault = nil, nil, nil;
+            else
+                table.insert(state.actions, editIndex, removed);
+            end
+        end
+        imgui.SameLine();
+        if imgui.Button('CANCEL##gm_pet_cancel', { 90, 34 }) then state.petEdit, state.petForm = nil, nil; end
+    else
+        imgui.PushStyleColor(21, { 0.79, 0.60, 0.30, 1.0 });
+        imgui.PushStyleColor(0, { 0.02, 0.06, 0.12, 1.0 });
+        if imgui.Button('+ ADD RULE##gm_pet_add', { leftW - 30, 36 }) and save_form() then
+            state.status = 'Pet rule saved: ' .. (f.all and 'all pet moves' or n) .. ' -> ' .. f.set;
+            f.name[1] = '';
+        end
+        imgui.PopStyleColor(2);
+    end
+    imgui.EndChild();
+    imgui.EndChild();
+
+    -- Right column -------------------------------------------------------------
+    imgui.SameLine();
+    imgui.BeginChild('gm_pet_right', { 0, 430 }, ImGuiChildFlags_Borders);
+    imgui.TextColored(gold, 'SAVED PET RULES (' .. job .. ')');
+    imgui.SameLine(math.max(260, aw - leftW - 290));
+    imgui.TextColored(dim, 'A named move wins over "All moves"');
+    imgui.Separator();
+    local cW = math.max(300, aw - leftW - 40);
+    local c2, c3, c4, c5 = math.floor(cW * 0.24), math.floor(cW * 0.50), math.floor(cW * 0.74), cW - 64;
+    imgui.TextColored(dim, 'When'); imgui.SameLine(c2); imgui.TextColored(dim, 'Move');
+    imgui.SameLine(c3); imgui.TextColored(dim, 'Set'); imgui.SameLine(c4); imgui.TextColored(dim, 'Job');
+    imgui.Separator();
+    -- Which pet rule is in use right now?
+    local activeIndex;
+    if pa then
+        for _, it in ipairs(state.petPageRules(job)) do
+            local r = it.rule;
+            if r.actionType == 'Pet Action' and r.name ~= '*' and r.name:lower() == pa.name:lower() then activeIndex = it.index; end
+        end
+        if not activeIndex then
+            for _, it in ipairs(state.petPageRules(job)) do
+                if it.rule.actionType == 'Pet Action' and it.rule.name == '*' then activeIndex = it.index; end
+            end
+        end
+    end
+    local rows = state.petPageRules(job);
+    for _, it in ipairs(rows) do
+        local r = it.rule;
+        local isPet = r.actionType == 'Pet Action';
+        local col = it.index == activeIndex and good or white;
+        imgui.TextColored(col, (it.index == activeIndex and '> ' or '') .. (isPet and 'Pet performs' or 'Your command'));
+        imgui.SameLine(c2);
+        imgui.TextColored(r.name == '*' and dim or col, isPet and (r.name == '*' and 'All moves' or r.name)
+            or (r.name == 'Ready' and 'All Ready' or ('All ' .. (r.name:match(': (.+)$') or r.name))));
+        imgui.SameLine(c3);
+        imgui.TextColored(gold, tostring(r.set));
+        imgui.SameLine(c4);
+        imgui.TextColored(col, (r.job or 'Any') == 'Any' and 'All' or r.job);
+        imgui.SameLine(c5);
+        if isPet then
+            if imgui.SmallButton('Edit##gm_pet_edit_' .. it.index) then
+                state.petEdit = r;
+                state.petForm = { name = { r.name == '*' and '' or r.name }, set = r.set or '', job = r.job or 'Any', all = r.name == '*' };
+            end
+        else
+            imgui.TextColored(dim, '(box 1)');
+        end
+    end
+    if #rows == 0 then imgui.TextColored(dim, 'No pet rules yet. Start on the left.'); end
+    imgui.Spacing();
+    imgui.TextColored(dim, 'Green = in use right now. Remove a rule with Edit.');
+    imgui.EndChild();
+
+    imgui.Spacing();
+    if imgui.CollapsingHeader('How does this work?##gm_pet_help') then
+        imgui.TextWrapped('1  YOUR COMMAND: when you press a Blood Pact (SMN) or a Ready move (BST), GearMaster puts on the delay set before the command reaches the server, like a precast set.');
+        imgui.TextWrapped('2  THE PET\'S MOVE: a moment later your pet starts the move. GearMaster sees it in the game data and wears the set of the matching rule until the pet is finished (or 4 seconds for abilities, cast time + 1 second for pet spells). Then your normal set comes back.');
+        imgui.TextWrapped('WHILE A PET IS OUT: as long as a pet is out, its Idle set (or the one for any pet) replaces your normal Idle set; same for Engaged. When the pet is released or dies, your normal sets come back.');
+        imgui.TextWrapped('A rule with a move name wins over "All moves". For extra conditions (weather, HP, mode ...) use SITUATIONS with the trigger "Pet Action".');
+    end
+end
+
+function state.drawRangedItems()
+    local gold, dim = { 0.96, 0.79, 0.49, 1.0 }, { 0.62, 0.72, 0.84, 1.0 };
+    local job = current_job();
+    if job == 'Unknown' then imgui.Text('Waiting for main job detection.'); return; end
+    local f = state.riForm or { pre = '', mid = '', job = job, item = { '' }, itemSet = '', itemJob = job, search = { '' } };
+    state.riForm = f;
+    local names = state.setChoices(job);
+    local function setCombo(label, current, allowNone)
+        local picked;
+        if imgui.BeginCombo(label, current ~= '' and current or '(None)') then
+            if allowNone and imgui.Selectable('(None)##' .. label, current == '') then picked = ''; end
+            for _, n in ipairs(names) do
+                if imgui.Selectable(n .. '##' .. label, n == current) then picked = n; end
+            end
+            imgui.EndCombo();
+        end
+        return picked;
+    end
+    local function jobCombo(label, current)
+        local picked;
+        if imgui.BeginCombo(label, current) then
+            for _, j in ipairs({ 'Any', job }) do
+                if imgui.Selectable(j .. '##' .. label, j == current) then picked = j; end
+            end
+            imgui.EndCombo();
+        end
+        return picked;
+    end
+
+    -- RANGED ---------------------------------------------------------------
+    imgui.TextColored(gold, 'RANGED ATTACK  /  PRESHOT & MIDSHOT');
+    imgui.TextWrapped('Preshot is worn when you start shooting (Snapshot, Rapid Shot). Midshot is worn while the shot flies (Ranged Accuracy, Ranged Attack, damage). In precision mode both are sent together with the shot, in the right order.');
+    for _, r in ipairs(state.actions) do
+        if r.actionType == 'Ranged' and ((r.job or 'Any') == 'Any' or r.job == job) then
+            imgui.TextColored(dim, ('  saved: %s  ->  %s  [%s]'):format(r.phase == 'Midcast' and 'Midshot' or 'Preshot', tostring(r.set), tostring(r.job or 'Any')));
+        end
+    end
+    imgui.PushItemWidth(300);
+    local pick = setCombo('Preshot set##gm_ri_pre', f.pre, true); if pick then f.pre = pick; end
+    pick = setCombo('Midshot set##gm_ri_mid', f.mid, true); if pick then f.mid = pick; end
+    pick = jobCombo('Job##gm_ri_job', f.job); if pick then f.job = pick; end
+    imgui.PopItemWidth();
+    if imgui.Button('SAVE RANGED SETS##gm_ri_save', { 190, 28 }) then
+        local ok1 = state.saveActionRule({ actionType = 'Ranged', name = 'Ranged', phase = 'Precast', scope = 'all', set = f.pre, job = f.job, enabled = true });
+        local ok2 = ok1 and state.saveActionRule({ actionType = 'Ranged', name = 'Ranged', phase = 'Midcast', scope = 'all', set = f.mid, job = f.job, enabled = true });
+        if ok1 and ok2 then state.status = 'Ranged sets saved (' .. f.job .. ').'; end
+    end
+    imgui.Spacing(); imgui.Separator(); imgui.Spacing();
+
+    -- ITEMS -----------------------------------------------------------------
+    imgui.TextColored(gold, 'ITEMS');
+    imgui.TextWrapped('Gear that is worn while you use an item, e.g. a Holy Water set or gear that improves potions. Leave the name empty for "all items".');
+    imgui.PushItemWidth(300);
+    imgui.InputText('Item name (empty = all items)##gm_ri_item', f.item, 96);
+    imgui.InputText('Search your usable items##gm_ri_search', f.search, 64);
+    imgui.PopItemWidth();
+    imgui.BeginChild('gm_ri_items', { 0, 120 }, ImGuiChildFlags_Borders);
+    local q = (f.search[1] or ''):lower();
+    local shown = 0;
+    for _, n in ipairs(state.usableItems()) do
+        if q == '' or n:lower():find(q, 1, true) then
+            if imgui.Selectable(n .. '##gm_ri_pick', f.item[1] == n) then f.item[1] = n; end
+            shown = shown + 1;
+            if shown >= 60 then break; end
+        end
+    end
+    if shown == 0 then imgui.TextColored(dim, 'No usable items found in Inventory / Temporary.'); end
+    imgui.EndChild();
+    imgui.PushItemWidth(300);
+    pick = setCombo('Item set##gm_ri_iset', f.itemSet, false); if pick then f.itemSet = pick; end
+    pick = jobCombo('Job##gm_ri_ijob', f.itemJob); if pick then f.itemJob = pick; end
+    imgui.PopItemWidth();
+    if imgui.Button('ADD ITEM RULE##gm_ri_iadd', { 190, 28 }) then
+        local n = (f.item[1] or ''):match('^%s*(.-)%s*$');
+        if f.itemSet == '' or not state.sets[f.itemSet] then state.status = 'Choose a set for the item rule.';
+        elseif state.saveActionRule({ actionType = 'Item', name = n ~= '' and n or '*', scope = n == '' and 'all' or nil,
+            set = f.itemSet, job = f.itemJob, enabled = true }) then
+            state.status = 'Item rule saved: ' .. (n ~= '' and n or 'all items') .. ' -> ' .. f.itemSet;
+            f.item[1] = '';
+        end
+    end
+    for i, r in ipairs(state.actions) do
+        if r.actionType == 'Item' and ((r.job or 'Any') == 'Any' or r.job == job) then
+            imgui.Text(('%s  ->  %s  [%s]'):format(r.name == '*' and 'All items' or r.name, tostring(r.set), tostring(r.job or 'Any')));
+            imgui.SameLine();
+            if imgui.SmallButton('Remove##gm_ri_del_' .. i) then
+                local removed = table.remove(state.actions, i);
+                if not gm_save_or_warn() then table.insert(state.actions, i, removed); end
+                break;
+            end
+        end
+    end
+end
+
+function state.currentDefaultName(maxAge)
+    local now = os.clock();
+    local c = state.defaultNameCache;
+    if maxAge and c and now - c.t < maxAge then return c.name; end
+    local job, combat = current_job(), combat_state();
+    local name;
+    if job ~= 'Unknown' and combat then
+        name = state.pickDefault(job, combat);
+    end
+    state.defaultNameCache = { t = now, name = name };
+    return name;
+end
+
+-- Flatten a set and its base chain into slotName -> item entry.
+function state.resolveSet(name, depth, seen, maxAge)
+    depth, seen = depth or 0, seen or {};
+    local set = state.sets[name];
+    if type(set) ~= 'table' or seen[name] or depth > 8 then return {}; end
+    seen[name] = true;
+    local flat = {};
+    local base = set._base;
+    if type(base) == 'string' and base ~= '' then
+        local baseName = base == '@default' and state.currentDefaultName(maxAge) or base;
+        if baseName then
+            for key, entry in pairs(state.resolveSet(baseName, depth + 1, seen, maxAge)) do flat[key] = entry; end
+        end
+    end
+    for slot = 0, 15 do
+        local key = equipped_slot_map[slot];
+        if type(set[key]) == 'table' then flat[key] = set[key]; end
+    end
+    return flat;
+end
+
+-- Would giving `setName` the base `baseName` create a loop?
+function state.wouldCycle(setName, baseName)
+    local guard = 0;
+    while type(baseName) == 'string' and baseName ~= '' and baseName ~= '@default' and guard < 12 do
+        if baseName == setName then return true; end
+        local nextSet = state.sets[baseName];
+        baseName = type(nextSet) == 'table' and nextSet._base or nil;
+        guard = guard + 1;
+    end
+    return false;
+end
+
+state.slotAliases = {
+    ears = { 'Ear1', 'Ear2' }, ear = { 'Ear1', 'Ear2' },
+    rings = { 'Ring1', 'Ring2' }, ring = { 'Ring1', 'Ring2' },
+    weapons = { 'Main', 'Sub', 'Range', 'Ammo' }, weapon = { 'Main', 'Sub', 'Range', 'Ammo' },
+    armor = { 'Head', 'Body', 'Hands', 'Legs', 'Feet' },
+    ranged = { 'Range', 'Ammo' },
+};
+
+function state.slotNames(token)
+    token = tostring(token or ''):lower();
+    local list = {};
+    if token == 'all' then
+        for slot = 0, 15 do list[#list + 1] = equipped_slot_map[slot]; end
+        return list;
+    end
+    if state.slotAliases[token] then return state.slotAliases[token]; end
+    for slot = 0, 15 do
+        if equipped_slot_map[slot]:lower() == token then return { equipped_slot_map[slot] }; end
+    end
+    if token == 'ranged' or token == 'range' then return { 'Range' }; end
+    return nil;
+end
+
+function state.setLock(token, lock)
+    local list = state.slotNames(token);
+    if not list then state.status = 'Unknown slot: ' .. tostring(token); return false; end
+    for _, key in ipairs(list) do state.locks[key] = lock and true or nil; end
+    state.lastDefault = nil; -- re-evaluate: unlocked slots catch up with the current set
+    state.log((lock and 'LOCK ' or 'UNLOCK ') .. tostring(token));
+    return true;
+end
+
+function state.lockList()
+    local names = {};
+    for slot = 0, 15 do
+        local key = equipped_slot_map[slot];
+        if state.locks[key] then names[#names + 1] = key; end
+    end
+    return table.concat(names, ', ');
+end
+
+function state.drawLayers()
+    local gold, dim = { 0.96, 0.79, 0.49, 1.0 }, { 0.62, 0.72, 0.84, 1.0 };
+    -- SLOT LOCKS ------------------------------------------------------------
+    imgui.TextColored(gold, 'SLOT LOCKS');
+    imgui.TextWrapped('A locked slot keeps its current item. Automatic swaps skip it until you unlock it. (Also: /gm lock <slot>, /gm unlock <slot|all>)');
+    for slot = 0, 15 do
+        local key = equipped_slot_map[slot];
+        local locked = state.locks[key] == true;
+        imgui.PushStyleColor(21, locked and { 0.52, 0.30, 0.12, 1.0 } or { 0.075, 0.14, 0.23, 1.0 });
+        if imgui.Button((locked and 'LOCKED  ' or '') .. key .. '##gm_lock_' .. key, { 118, 28 }) then
+            state.setLock(key, not locked);
+        end
+        imgui.PopStyleColor(1);
+        if slot % 4 ~= 3 then imgui.SameLine(); end
+    end
+    if imgui.Button('UNLOCK ALL##gm_lock_all', { 150, 28 }) then state.setLock('all', false); end
+    if (state.encumberedText or '') ~= '' then
+        imgui.TextColored({ 0.90, 0.50, 0.45, 1.0 }, 'Sealed by the game right now (encumbrance): ' .. state.encumberedText);
+        imgui.TextColored(dim, 'GearMaster skips these slots automatically until the seal is gone.');
+    end
+    imgui.Spacing();
+    imgui.Separator();
+    imgui.Spacing();
+
+    -- LAYERED SETS ----------------------------------------------------------
+    local job = current_job();
+    imgui.TextColored(gold, 'LAYERED SETS');
+    imgui.TextWrapped('Give a set a base. The set then only needs the slots it changes; everything else comes from the base. Example: an overlay with just Neck, Waist and Ring for a weaponskill, with the base set to "Current default", is worn on top of whatever Idle or TP set you have on.');
+    local names = {};
+    for name, set in pairs(state.sets) do
+        if type(set) == 'table' and ((set._job or 'Any') == 'Any' or (set._job or 'Any') == job) then names[#names + 1] = name; end
+    end
+    table.sort(names);
+    if not state.sets[state.layerSet or ''] then
+        state.layerSet = state.sets[state.selectedSet or ''] and state.selectedSet or names[1];
+    end
+    if not state.layerSet then imgui.TextColored(dim, 'No sets yet. Create one in Set Maker first.'); return; end
+
+    imgui.PushItemWidth(300);
+    if imgui.BeginCombo('Set##gm_layer_set', state.layerSet) then
+        for _, name in ipairs(names) do
+            if imgui.Selectable(name, name == state.layerSet) then state.layerSet = name; end
+        end
+        imgui.EndCombo();
+    end
+    local set = state.sets[state.layerSet];
+    local base = type(set._base) == 'string' and set._base ~= '' and set._base or nil;
+    local baseLabel = '(none)';
+    if base == '@default' then baseLabel = 'Current default (Idle / TP / Resting)';
+    elseif base then baseLabel = base .. (state.sets[base] and '' or '  (missing!)'); end
+    if imgui.BeginCombo('Base##gm_layer_base', baseLabel) then
+        if imgui.Selectable('(none)', base == nil) then
+            set._base = nil; gm_save_or_warn(); state.lastDefault = nil;
+        end
+        if imgui.Selectable('Current default (Idle / TP / Resting)', base == '@default') then
+            set._base = '@default'; gm_save_or_warn(); state.lastDefault = nil;
+        end
+        for _, name in ipairs(names) do
+            if name ~= state.layerSet then
+                if state.wouldCycle(state.layerSet, name) then
+                    imgui.TextColored(dim, '   ' .. name .. '  (would loop)');
+                elseif imgui.Selectable(name, base == name) then
+                    set._base = name; gm_save_or_warn(); state.lastDefault = nil;
+                end
+            end
+        end
+        imgui.EndCombo();
+    end
+    imgui.PopItemWidth();
+
+    -- Preview of the resulting equipment.
+    imgui.Spacing();
+    imgui.TextColored(gold, 'RESULT WHEN EQUIPPED');
+    if base == '@default' then
+        imgui.TextColored(dim, 'Base follows your active default: ' .. tostring(state.currentDefaultName(0.5) or '(none right now)'));
+    end
+    local flat = state.resolveSet(state.layerSet, nil, nil, 0.5);
+    for slot = 0, 15 do
+        local key = equipped_slot_map[slot];
+        local entry = flat[key];
+        local own = type(set[key]) == 'table';
+        local text, color;
+        if not entry then text, color = '-', { 0.45, 0.50, 0.58, 1.0 };
+        else
+            local label = entry.name;
+            if not label or label == '' then
+                local ok, resolved = pcall(item_name, entry.id);
+                label = ok and resolved or ('Item #' .. tostring(entry.id));
+            end
+            text = label .. (own and '   (this set)' or '   (from base)');
+            color = own and { 0.98, 0.86, 0.55, 1.0 } or { 0.62, 0.78, 0.92, 1.0 };
+        end
+        imgui.TextColored(color, ('%-6s  %s%s'):format(key, text, state.locks[key] and '   [LOCKED]' or ''));
     end
 end
 
@@ -2473,20 +5156,31 @@ end
 local function find_action_rule(kind, name, phase, spellGroup)
     local job = current_job();
     if job == 'Unknown' or not name then return nil; end
+    -- Conditional situation rules (weather, day, HP/MP/TP ...) win over plain rules.
+    local situation = state.situationForAction(job, kind, name, phase, spellGroup);
+    if situation then return situation; end
     local best, bestScore = nil, -1;
     for _, rule in ipairs(state.actions) do
         local ruleKind = rule.actionType == 'Ability' and 'Job Ability' or rule.actionType;
         local rulePhase = rule.phase or 'Precast';
+        -- v1.8.1: "All Blood Pacts: Rage/Ward" and "All Ready moves" work whichever way the game sends them.
+        if rule.scope == 'abilityType' and kind == 'Pet Ability' and ruleKind == 'Job Ability' then ruleKind = kind; end
         if ruleKind == kind and type(rule.name) == 'string'
-            and (kind ~= 'Spell' or rulePhase == phase)
+            and ((kind ~= 'Spell' and kind ~= 'Ranged') or rulePhase == phase)
             and (rule.job == nil or rule.job == 'Any' or rule.job == job)
             and rule.enabled ~= false then
             local isGroup = kind == 'Spell' and rule.scope == 'group';
             local isAll = kind ~= 'Spell' and rule.scope == 'all';
-            local matches = (isGroup and spellGroup and rule.name:lower() == spellGroup:lower())
-                or isAll or (not isGroup and rule.name:lower() == name:lower());
+            local isType = rule.scope == 'abilityType';
+            local matches;
+            if isType then
+                matches = state.curAbilityType ~= nil and rule.name:lower() == state.curAbilityType:lower();
+            else
+                matches = (isGroup and spellGroup and rule.name:lower() == spellGroup:lower())
+                    or isAll or (not isGroup and rule.name:lower() == name:lower());
+            end
             if matches then
-                local score = ((isGroup or isAll) and 0 or 10) + (rule.job == job and 1 or 0);
+                local score = (isType and 5 or (isGroup or isAll) and 0 or 10) + (rule.job == job and 1 or 0);
                 if score > bestScore then best, bestScore = rule, score; end
             end
         end
@@ -2494,32 +5188,456 @@ local function find_action_rule(kind, name, phase, spellGroup)
     return best;
 end
 
+state.findActionRule = find_action_rule;
+
+-- A virtual default never modifies the player's stored action rules.
+function state.isFastCast(name)
+    return type(name)=='string' and name:lower():gsub('[%s_%-]', '') == 'fastcast';
+end
+
+function state.precastFor(name, group, job)
+    local rule = find_action_rule('Spell', name, 'Precast', group);
+    if rule or state.fastCastRulesOnly then return rule; end
+    local exact = state.sets.FastCast;
+    if type(exact)=='table' and (not exact._job or exact._job=='Any' or exact._job==job) then
+        return {set='FastCast', automatic=true};
+    end
+    local fallback;
+    for key, set in pairs(state.sets) do
+        if state.isFastCast(key) and type(set)=='table'
+            and (not set._job or set._job=='Any' or set._job==job) then
+            if fallback then return nil; end
+            fallback = key;
+        end
+    end
+    if fallback then return {set=fallback, automatic=true}; end
+end
+
 local function match_action(kind, name, spellId)
     if not name or not state.autoEquip then return; end
     local job = current_job();
     if job == 'Unknown' then return; end
+    state.timeoutNote = nil;
     state.lastAction = kind .. ': ' .. name;
+    if state.forceUntil and os.clock() < state.forceUntil then return; end
     local phase = kind == 'Spell' and 'Precast' or nil;
     local spellGroup = kind == 'Spell' and spell_group_for_id(spellId) or nil;
-    local rule = find_action_rule(kind, name, phase, spellGroup);
+    local rule;
+    state.curElement = kind == 'Spell' and state.actionElement('Spell', spellId) or nil;
+    if kind == 'Spell' then rule = state.precastFor(name, spellGroup, job);
+    else rule = find_action_rule(kind, name, phase, spellGroup); end
+    local prep = state.pendingAction;
+    local prepared = prep and prep.prepared and prep.name:lower() == name:lower() and prep.job == job
+        and prep.deadline > os.clock() and rule and state.gearReport and state.gearReport.name == rule.set;
+    if prep and prep.prepared then
+        state.pendingAction, state.lastDefault = nil, nil;
+    end
     -- Track spells even when only a Midcast rule exists.
     if kind == 'Spell' then
         local mid = find_action_rule(kind, name, 'Midcast', spellGroup);
+        state.curElement = nil;
         if not rule and not mid then return; end
-        if rule and not equip_named_set(rule.set) then return; end
+        state.castSummary = {};
+        if rule and not prepared and not equip_named_set(rule.set, phase) then return; end
         state.pendingAction = { kind = kind, name = name, job = job,
-            phase = 'Precast', midcastSet = mid and mid.set or nil };
+            precast=rule, group=spellGroup, preparedGear=prepared,
+            deadline = os.clock() + state.timeouts.precastStart, phase = 'Precast',
+            midcastSet = mid and mid.set or nil, spellId = spellId,
+            late = mid and mid.late == true or nil, interim = mid and mid.interim or nil };
         state.returnStatus = 'Spell precast: ' .. name;
     elseif rule and equip_named_set(rule.set) then
-        state.pendingAction = { kind = kind, name = name, job = job };
+        state.pendingAction = { kind = kind, name = name, job = job, deadline = os.clock() + state.timeouts.abilityDone };
         state.returnStatus = 'Waiting for action completion: ' .. name;
     end
 end
 
+-- Optional advance preparation. The player still initiates the spell.
+-- Preparation by itself never starts a spell.
+function state.prepareCast(name)
+    if not state.autoEquip or state.pendingAction or not combat_state() then
+        state.status = 'Prepare requires Auto Equip, a ready player and no action in progress.'; return;
+    end
+    local rule = find_action_rule('Spell', name, 'Precast', nil);
+    if not rule then state.status = 'No matching Precast rule.'; return; end
+    state.castSummary, state.timeoutNote = nil, nil;
+    if equip_named_set(rule.set, 'Precast') then
+        state.pendingAction = { kind='Spell', name=name, job=current_job(), phase='Precast',
+            prepared=true, deadline=os.clock()+3 };
+    end
+end
+
+-- A single short-lived request belongs to the current Precast only.
+function state.cancelHold(reason)
+    local name = state.pendingAction and state.pendingAction.name or 'Spell';
+    state.pendingAction, state.lastDefault = nil, nil;
+    state.timeoutNote = name .. ' cancelled: ' .. reason;
+    state.returnStatus = state.timeoutNote;
+    print('[GearMaster] ' .. state.timeoutNote);
+end
+
+-- A macro may address a party member or the caster while an enemy is selected.
+-- Preserve the actual recipient. Never redirect a held spell to a new selection.
+function state.castTarget(data, actor, name, previous)
+    local ok, target = pcall(function()
+        local index = data:byte(9) + 256 * data:byte(10);
+        local id = le_u32(data, 4);
+        if index <= 0 or id <= 0 then return nil; end
+        local mm = AshitaCore:GetMemoryManager();
+        local entity = mm:GetEntity();
+        if entity:GetServerId(index) ~= id then return nil; end
+        local hp = entity:GetHPPercent(index);
+        local raise = name:lower():match('^raise') or name:lower()=='arise'
+            or name:lower()=='tractor';
+        if not hp or (hp <= 0 and not raise) then return nil; end
+        if previous then
+            if previous.selected and mm:GetTarget():GetTargetIndex(0) ~= index then return nil; end
+            if previous.down ~= (hp <= 0) then return nil; end
+            return previous;
+        end
+        return { selected=id ~= actor and mm:GetTarget():GetTargetIndex(0)==index, down=hp<=0 };
+    end);
+    if ok then return target; end
+end
+
+function state.updateHold(p, now, job, combat)
+    local h, r = p.hold, state.gearReport;
+    if now >= p.deadline then return state.cancelHold('FastCast timeout'); end
+    if combat ~= h.combat or p.job ~= job or h.actor ~= player_server_id()
+        or not gm_character or gm_detect_character() ~= gm_character
+        or not state.castTarget(h.data,h.actor,p.name,h.target) then
+        return state.cancelHold('player or target changed');
+    end
+    if r ~= h.report or state.sets[r.name] ~= r.set or h.actions ~= state.actions
+        or p.precast.enabled == false or p.precast.set ~= r.name then
+        return state.cancelHold('rule or set changed');
+    end
+    -- Check on every rendered frame while held, including on high refresh displays.
+    r.nextCheck = 0;
+    state.checkGear(now);
+    if state.gearReport ~= r or r.confirmed ~= h.total then return; end
+    local rule = state.precastFor(p.name, p.group, job);
+    if not rule or rule.set ~= r.name or rule.automatic ~= p.precast.automatic then
+        return state.cancelHold('rule changed');
+    end
+    -- Detach before calling Ashita, including synchronous packet callbacks.
+    p.hold, p.deadline, p.released = nil, now + 4, h.data:sub(5,14);
+    local ok, result = pcall(function()
+        local bytes = { h.data:byte(1, #h.data) };
+        -- Keep the original action header and payload, never the trailing buffer.
+        return AshitaCore:GetPacketManager():AddOutgoingPacket(0x1A, bytes);
+    end);
+    if not ok or result == false then return state.cancelHold('send failed'); end
+    state.returnStatus = ('%s released at %d/%d after %.0f ms'):format(p.name,h.total,h.total,1000 * (now - h.start));
+end
+
+-- The event may expose a padded backing buffer. Retain the single action only.
+function state.actionBytes(e, data)
+    local n = tonumber(e.size);
+    local declared = math.floor(data:byte(2) / 2) * 4;
+    if not n or n == 0 then n = declared > 0 and declared or #data; end
+    if n < 16 or n > 64 or n % 4 ~= 0 or n > #data
+        or (declared > 0 and declared ~= n) then return nil; end
+    return data:sub(1, n);
+end
+
+-- v1.6.0 PRECISION MODE ----------------------------------------------------
+-- Same principle as LuAshitacast 2.14 (c) ThornyFFXI, MIT license, see
+-- LICENSE_LuAshitacast.txt: the outgoing action is held back, the equipment
+-- packets are queued first, then the action itself is re-sent, and for spells
+-- and ranged attacks the Midcast / Midshot set follows right behind it. The
+-- server therefore receives: precast gear -> action -> midcast gear, always in
+-- this order and without waiting for a round trip. Implementation is GearMaster's own.
+if state.precision == nil then state.precision = true; end
+state.elementNames = { [0] = 'Fire', [1] = 'Ice', [2] = 'Wind', [3] = 'Earth', [4] = 'Thunder', [5] = 'Water', [6] = 'Light', [7] = 'Dark' };
+state.dayElements = { [0] = 'Fire', [1] = 'Earth', [2] = 'Water', [3] = 'Wind', [4] = 'Ice', [5] = 'Thunder', [6] = 'Light', [7] = 'Dark' };
+
+-- Element of the action being evaluated (spells, and weaponskills that carry one).
+function state.actionElement(kind, id)
+    local ok, element = pcall(function()
+        local res;
+        if kind == 'Spell' then res = resources:GetSpellById(id);
+        elseif kind == 'Weaponskill' then res = resources:GetAbilityById(id); end
+        return res and tonumber(res.Element);
+    end);
+    if ok and element and state.elementNames[element] then return state.elementNames[element]; end
+    return nil;
+end
+
+-- Item used by an outgoing 0x37 packet: index at 0x0E, container at 0x10.
+function state.itemFromPacket(data)
+    local index, bag = data:byte(0x0E + 1), data:byte(0x10 + 1);
+    if not index or not bag then return nil; end
+    local ok, id, name, castTime = pcall(function()
+        local item = inventory:GetContainerItem(bag, index);
+        if not item or (item.Count or 0) <= 0 then return nil; end
+        local res = resources:GetItemById(item.Id);
+        local n = res and res.Name and (res.Name[1] or res.Name[0]);
+        return tonumber(item.Id), n, res and tonumber(res.CastTime);
+    end);
+    if ok and type(name) == 'string' and name ~= '' then return id, name, castTime; end
+    return nil;
+end
+
+-- A copy of the outgoing packet, limited to its declared size.
+function state.packetBytes(e, data)
+    local n = tonumber(e.size);
+    local declared = math.floor((data:byte(2) or 0) / 2) * 4;
+    if not n or n == 0 then n = declared > 0 and declared or #data; end
+    if n < 8 or n > 128 or n % 4 ~= 0 or n > #data or (declared > 0 and declared ~= n) then return nil; end
+    return data:sub(1, n);
+end
+
+function state.inject(id, data)
+    local ok, result = pcall(function()
+        return AshitaCore:GetPacketManager():AddOutgoingPacket(id, { data:byte(1, #data) }) ~= false;
+    end);
+    return ok and result == true;
+end
+
+-- v1.8.0 LATE MIDCAST ------------------------------------------------------------
+-- A Midcast rule with "late" swaps the Midcast set shortly before the spell ends;
+-- until then the precast set or an "interim" set (e.g. DT / spell interruption) stays on.
+-- Like gFunc.SetMidDelay + InterimEquipSet in LuAshitacast, but without typing numbers:
+-- GearMaster measures each spell's real cast time (cast start -> finish) and keeps the
+-- shortest of the last five, so Fast Cast, buffs and server speed are already included.
+state.castLearn = state.castLearn or {};
+function state.learnedCastTime(spellId)
+    local list = spellId and state.castLearn[spellId];
+    if type(list) ~= 'table' or #list == 0 then return nil; end
+    local best = list[1];
+    for _, v in ipairs(list) do if v < best then best = v; end end
+    return best;
+end
+
+function state.rememberCastTime(spellId, seconds)
+    if not spellId or type(seconds) ~= 'number' or seconds <= 0 or seconds > 30 then return; end
+    local list = state.castLearn[spellId] or {};
+    list[#list + 1] = seconds;
+    while #list > 5 do table.remove(list, 1); end
+    state.castLearn[spellId] = list;
+end
+
+-- Called when the cast has started. Plans the late swap or equips right away.
+function state.planMidcast(p, now)
+    if not p.midcastSet or p.midDone then return; end
+    local learned = state.learnedCastTime(p.spellId);
+    if p.late and learned then
+        local due = now + learned - (state.midLead or 0.8);
+        if due > now + 0.05 then
+            p.midDue = due;
+            state.log(('MIDCAST LATE %s in %.2f s (learned cast %.2f s)'):format(p.name, due - now, learned));
+            return;
+        end
+    elseif p.late then
+        state.log('MIDCAST LATE ' .. tostring(p.name) .. ': first cast, measuring the cast time - midcast now');
+    end
+    p.midDone = true;
+    if equip_named_set(p.midcastSet, 'Midcast') then state.returnStatus = 'Spell midcast: ' .. p.name; end
+end
+
+-- v1.7.0: facts about the action being evaluated, for Situation conditions.
+function state.setActionContext(kind, actionId, data, packetId)
+    state.curTargetIndex, state.curMpCost, state.curAbilityType = nil, nil, nil;
+    if (kind == 'Job Ability' or kind == 'Pet Ability') and actionId then
+        state.curAbilityType = state.abilityTypeOf(actionId);
+    end
+    if type(data) == 'string' then
+        local lo, hi;
+        if packetId == 0x37 then lo, hi = data:byte(0x0C + 1), data:byte(0x0D + 1);
+        else lo, hi = data:byte(0x08 + 1), data:byte(0x09 + 1); end
+        if lo and hi then state.curTargetIndex = lo + hi * 256; end
+    end
+    if kind == 'Spell' and actionId then
+        pcall(function()
+            local res = resources:GetSpellById(actionId);
+            state.curMpCost = res and tonumber(res.ManaCost or res.MPCost or res.MpCost) or nil;
+        end);
+    end
+end
+
+function state.clearActionContext()
+    state.curTargetIndex, state.curMpCost, state.curAbilityType = nil, nil, nil;
+end
+
+-- v1.8.1: ability groups by recast timer, the same table LuAshitacast uses.
+state.abilityTypes = { [173] = 'Blood Pact: Rage', [174] = 'Blood Pact: Ward', [102] = 'Ready' };
+function state.abilityTypeOf(actionId)
+    local t;
+    pcall(function()
+        local res = resources:GetAbilityById(actionId + 0x200);
+        t = res and state.abilityTypes[tonumber(res.RecastTimerId) or -1];
+    end);
+    return t;
+end
+
+function state.targetKind(index)
+    if type(index) ~= 'number' or index <= 0 then return nil; end
+    local me;
+    pcall(function() me = AshitaCore:GetMemoryManager():GetParty():GetMemberTargetIndex(0); end);
+    if index == me then return 'Self'; end
+    if index >= 0x400 then return 'Ally / player'; end
+    return 'Enemy / NPC';
+end
+
+-- Returns true when the packet was handled (blocked and re-sent behind the gear).
+function state.precisionOut(e, kind, name, actionId)
+    if not state.precision or not name then return false; end
+    if state.forceUntil and os.clock() < state.forceUntil then return false; end
+    local job = current_job();
+    if job == 'Unknown' then return false; end
+    local data = state.packetBytes(e, e.data_modified or e.data);
+    if not data then return false; end
+    local now = os.clock();
+    -- Identical packet again (client resend): it was already sent behind the gear.
+    if state.lastActionPacket == data and now - (state.lastActionAt or 0) < 1.5 then
+        e.blocked = true;
+        return true;
+    end
+    local group = kind == 'Spell' and spell_group_for_id(actionId) or nil;
+    state.curElement = state.actionElement(kind, actionId);
+    state.setActionContext(kind, actionId, data, e.id);
+    local pre, mid;
+    if kind == 'Spell' then
+        pre = state.precastFor(name, group, job);
+        mid = find_action_rule('Spell', name, 'Midcast', group);
+    elseif kind == 'Ranged' then
+        pre = find_action_rule('Ranged', 'Ranged', 'Precast', nil);
+        mid = find_action_rule('Ranged', 'Ranged', 'Midcast', nil);
+    else
+        pre = find_action_rule(kind, name, nil, nil);
+    end
+    state.curElement = nil;
+    state.clearActionContext();
+    state.timeoutNote = nil;
+    state.lastAction = kind .. ': ' .. name;
+    if not pre and not mid then return false; end
+
+    state.pendingAction, state.lastDefault = nil, nil;
+    state.castSummary = {};
+    local preSource = (kind == 'Spell' and 'Precast') or (kind == 'Ranged' and 'Preshot') or nil;
+    if pre then equip_named_set(pre.set, preSource); end
+    -- v1.7.0: the original is only blocked AFTER the copy was queued successfully.
+    -- (A packet event is never set back to "not blocked".)
+    if not state.inject(e.id, data) then
+        state.log('PRECISION inject failed for ' .. kind .. ' ' .. name .. ' - original passes unchanged');
+        return true;
+    end
+    e.blocked = true;
+    state.lastActionPacket, state.lastActionAt = data, now;
+    local midSource = (kind == 'Spell' and 'Midcast') or (kind == 'Ranged' and 'Midshot') or nil;
+    local lateMid = kind == 'Spell' and mid and mid.late == true;
+    if lateMid then
+        if type(mid.interim) == 'string' and state.sets[mid.interim] then equip_named_set(mid.interim, 'Interim'); end
+    elseif mid and midSource then
+        equip_named_set(mid.set, midSource);
+    end
+    state.log(('PRECISION %s %s  pre=%s  mid=%s'):format(kind, name, pre and pre.set or '-', mid and mid.set or '-'));
+
+    local p = { kind = kind, name = name, job = job, precision = true, spellId = kind == 'Spell' and actionId or nil,
+        group = group, precast = pre, midcastSet = mid and mid.set or nil, midSent = mid ~= nil,
+        late = lateMid or nil, midDone = (mid ~= nil and not lateMid) or nil };
+    if kind == 'Spell' or kind == 'Ranged' then
+        p.phase, p.deadline = 'Precast', now + state.timeouts.precastStart;
+    elseif kind == 'Item' then
+        p.deadline = now + math.min(30, math.max(4, (tonumber(state.itemCastTime) or 0) / 4 + 3));
+    else
+        p.deadline = now + state.timeouts.abilityDone;
+    end
+    state.pendingAction = p;
+    state.returnStatus = (lateMid and 'Precast sent, midcast later: ' or mid and 'Precast + midcast sent: ' or 'Gear sent before action: ') .. name;
+    return true;
+end
+
+-- v1.8.0 PET ACTIONS ------------------------------------------------------------
+-- When the pet starts a move (Blood Pact, Ready, automaton or luopan action) its
+-- incoming action packet 0x28 names the move. While it runs, a matching
+-- "Pet Action" rule replaces the default set (like HandleDefault + GetPetAction in
+-- LuAshitacast). It ends on the pet's completion packet, an interrupt or a timer.
+function state.petInfo()
+    local ok, idx, sid = pcall(function()
+        local mm = AshitaCore:GetMemoryManager();
+        local me = mm:GetParty():GetMemberTargetIndex(0);
+        local pi = mm:GetEntity():GetPetTargetIndex(me);
+        if type(pi) ~= 'number' or pi == 0 then return nil; end
+        return pi, mm:GetEntity():GetServerId(pi);
+    end);
+    if ok and type(idx) == 'number' and type(sid) == 'number' and sid > 0 then return idx, sid; end
+    return nil;
+end
+
+function state.petActionEnd(reason)
+    if not state.petAction then return; end
+    state.log(('PET %s %s'):format(reason, tostring(state.petAction.name)));
+    state.petAction, state.lastDefault = nil, nil;
+end
+
+ashita.events.register('packet_in', 'gearmaster_pet_in', function(e)
+    if e.id ~= 0x28 or not state.autoEquip then return; end
+    local data = e.data_modified or e.data;
+    if type(data) ~= 'string' or #data < 12 then return; end
+    local _, petId = state.petInfo();
+    if not petId or le_u32(data, 0x05) ~= petId then return; end
+    local category = action_category(data);
+    if category == 4 or category == 11 or category == 13 then return state.petActionEnd('DONE'); end
+    if (category == 8 or category == 12) and state.bitsLE(data, 86, 16) == 28787 then
+        return state.petActionEnd('INTERRUPTED');
+    end
+    if category ~= 7 and category ~= 8 then return; end
+    if #data < 32 then return; end
+    local actionId = state.bitsLE(data, 213, 17);
+    if not actionId or actionId == 0 then return; end
+    local now = os.clock();
+    local name, deadline;
+    if category == 7 then
+        local message = state.bitsLE(data, 230, 10);
+        pcall(function()
+            if message == 43 then
+                name = resources:GetString('monsters.abilities', actionId - 256);
+            else
+                local res = resources:GetAbilityById(actionId + 512);
+                name = res and res.Name and (res.Name[1] or res.Name[0]);
+            end
+        end);
+        deadline = now + (state.petSkillDelay or 4.0);
+    else
+        local castTime;
+        pcall(function()
+            local res = resources:GetSpellById(actionId);
+            name = res and res.Name and (res.Name[1] or res.Name[0]);
+            castTime = res and tonumber(res.CastTime);
+        end);
+        deadline = now + (castTime or 0) / 4 + 1.0;
+    end
+    if type(name) ~= 'string' or name == '' then name = 'Pet move #' .. actionId; end
+    name = name:gsub('%z.*$', '');
+    state.petAction = { name = name, kind = category == 8 and 'Spell' or 'Ability', deadline = deadline };
+    state.lastPetActionName = name;
+    state.lastDefault = nil;
+    state.log(('PET START %s (%s)'):format(name, state.petAction.kind));
+end);
+
 -- Outgoing action packet 0x1A: category at 0x0A, action parameter at 0x0C.
--- This is a first-pass implementation for WS, spells and job abilities.
+-- Outgoing item use 0x37. Precision mode first, then the classic 1.5.1 logic.
+ashita.events.register('packet_out', 'gearmaster_item_out', function(e)
+    if e.id ~= 0x37 or e.blocked or e.injected or not state.autoEquip then return; end
+    local data = e.data_modified or e.data;
+    if type(data) ~= 'string' or #data < 0x12 then return; end
+    local _, name, castTime = state.itemFromPacket(data);
+    if not name then return; end
+    state.itemCastTime = castTime;
+    state.log('OUT   Item ' .. name);
+    if state.precisionOut(e, 'Item', name, nil) then return; end
+    if state.precision then return; end
+    -- Classic: equip right away, the item packet is not held back.
+    local rule = find_action_rule('Item', name, nil, nil);
+    if rule and equip_named_set(rule.set) then
+        state.pendingAction = { kind = 'Item', name = name, job = current_job(),
+            deadline = os.clock() + math.min(30, math.max(4, (tonumber(castTime) or 0) / 4 + 3)) };
+    end
+end);
+
 ashita.events.register('packet_out', 'gearmaster_action_out', function(e)
-    if e.id ~= 0x1A or not state.autoEquip then return; end
+    if e.id ~= 0x1A or e.blocked or e.injected or not state.autoEquip then return; end
     local data = e.data_modified or e.data;
     if type(data) ~= 'string' or #data < 14 then return; end
     local category = data:byte(0x0A + 1);
@@ -2535,31 +5653,178 @@ ashita.events.register('packet_out', 'gearmaster_action_out', function(e)
         kind = 'Job Ability'; name = resource_action_name(kind, actionId);
     elseif category == 13 then
         kind = 'Pet Ability'; name = resource_action_name(kind, actionId);
+    elseif category == 16 then
+        kind = 'Ranged'; name = 'Ranged';
     end
-    if kind then match_action(kind, name, kind == 'Spell' and actionId or nil); end
+    local old = state.pendingAction;
+    if kind and state.precision and not (old and old.hold) then
+        if old and old.prepared then state.pendingAction = nil; end
+        state.log(('OUT   %s %s'):format(kind, tostring(name)));
+        if state.precisionOut(e, kind, name, actionId) then return; end
+        return;
+    end
+    if old and old.released and old.phase == 'Precast' and old.deadline > os.clock()
+        and old.released == data:sub(5,14) then e.blocked = true; return; end
+    if old and old.hold then
+        if category == 3 and actionId == old.hold.id and data:sub(5,10) == old.hold.data:sub(5,10) then
+            e.blocked = true; return;
+        end
+        state.cancelHold('another action');
+    end
+    if not kind then return; end
+    local before, priorReport = state.pendingAction, state.gearReport;
+    state.log(('OUT   %s %s'):format(kind, tostring(name)));
+    if kind == 'Ranged' then
+        local pre = find_action_rule('Ranged', 'Ranged', 'Precast', nil);
+        local mid = find_action_rule('Ranged', 'Ranged', 'Midcast', nil);
+        if pre and not equip_named_set(pre.set, 'Preshot') then pre = nil; end
+        if pre or mid then
+            state.pendingAction = { kind = 'Ranged', name = 'Ranged', job = current_job(), phase = 'Precast',
+                deadline = os.clock() + state.timeouts.precastStart, midcastSet = mid and mid.set or nil };
+        end
+        return;
+    end
+    state.setActionContext(kind, actionId, data, 0x1A);
+    match_action(kind, name, kind == 'Spell' and actionId or nil);
+    state.clearActionContext();
+    local p, r = state.pendingAction, state.gearReport;
+    if kind ~= 'Spell' or not name or not p or p == before or not r or not p.precast
+        or r.source ~= 'Precast' or not state.isFastCast(p.precast.set)
+        or p.precast.set ~= r.name then return; end
+    local total, combat = #r.targets, combat_state();
+    if total == 0 or (combat ~= 'Engaged' and combat ~= 'Idle') then return; end
+    local now = os.clock();
+    -- A newly equipped set has already been checked in this callback.
+    if p.preparedGear or r == priorReport then
+        r.nextCheck = 0;
+        state.checkGear(now, true);
+    end
+    if r ~= state.gearReport then e.blocked = true; return state.cancelHold('profile changed'); end
+    -- v1.7.0: decide BEFORE blocking. 1.5.1 blocked first and then tried to
+    -- un-block when the FastCast set was already complete; that spell was lost.
+    if r.confirmed == total then
+        state.returnStatus = ('%s ready at %d/%d'):format(name,total,total);
+        return;
+    end
+    -- Stop the original before any fallible validation of a pending change.
+    e.blocked = true;
+    data = state.actionBytes(e, data);
+    if not data then return state.cancelHold('invalid action size'); end
+    local actor = player_server_id();
+    if not actor then return state.cancelHold('player unavailable'); end
+    local target = state.castTarget(data,actor,name);
+    if not target then return state.cancelHold('target unavailable'); end
+    if r.unresolved > 0 then return state.cancelHold('unresolved equipment'); end
+    p.hold = { data=data, actor=actor, report=r, id=actionId, start=now, total=total,
+        combat=combat, actions=state.actions, target=target };
+    p.deadline = now + 1.20;
+    state.returnStatus = ('Waiting for %s: FastCast %d/%d'):format(name,r.confirmed,total);
+end);
+
+-- Zone and inventory bookkeeping (0x0A zone in, 0x0B zone out, 0x1D-0x20 inventory).
+ashita.events.register('packet_in', 'gearmaster_state_in', function(e)
+    local id = e.id;
+    if id == 0x0B then
+        state.zoneEvent(true);
+    elseif id == 0x0A then
+        state.zoneEvent(false);
+        -- Diagnostic only (needs /gm log on): raw bytes around the area where the
+        -- zone packet may carry the weather, to find out the correct offset.
+        if state.logEnabled and type(e.data) == 'string' then
+            local d, parts = e.data, {};
+            for pos = 0x60, 0x71 do parts[#parts + 1] = ('%02X'):format(d:byte(pos + 1) or 0); end
+            state.log('ZONEPACKET size=' .. #d .. ' bytes[60..71]=' .. table.concat(parts, ' '));
+        end
+        -- The zone packet carries the current weather as a 16-bit value at 0x68
+        -- (seen in logs: 1 = Sunshine, 14 = Thunder). Later changes arrive as 0x57.
+        if type(e.data) == 'string' and #e.data >= 0x6A then
+            local w = e.data:byte(0x69) + e.data:byte(0x6A) * 256;
+            if w <= 19 then
+                state.weather, state.weatherCache = w, nil;
+                state.log('WEATHER ' .. tostring(w) .. ' = ' .. state.weatherText() .. '  (zone packet)');
+            end
+        end
+    elseif id == 0x57 then
+        local data = e.data;
+        if type(data) == 'string' and #data >= 10 then
+            local w = data:byte(9) + data:byte(10) * 256;
+            if w <= 19 then
+                state.weather, state.weatherCache = w, nil;
+                state.log('WEATHER ' .. tostring(w) .. ' = ' .. state.weatherText() .. '  (packet 0x57)');
+            end
+        end
+    elseif id == 0x1D or id == 0x1E or id == 0x1F or id == 0x20 then
+        state.invDirty();
+    elseif id == 0x1B and type(e.data) == 'string' and #e.data >= 0x62 then
+        -- v1.7.0: encumbrance flags, one bit per equipment slot at 0x60 (as in LuAshitacast).
+        local lo, hi = e.data:byte(0x60 + 1), e.data:byte(0x61 + 1);
+        local enc, list = {}, {};
+        for slot = 0, 15 do
+            local byte = slot < 8 and lo or hi;
+            if math.floor(byte / 2 ^ (slot % 8)) % 2 == 1 then
+                enc[slot] = true;
+                list[#list + 1] = equipped_slot_map[slot];
+            end
+        end
+        local text = table.concat(list, ', ');
+        if text ~= (state.encumberedText or '') then
+            state.encumbered, state.encumberedText, state.lastDefault = enc, text, nil;
+            state.gearReport = nil; -- re-send the current set for slots that were just released
+            state.log('ENCUMBRANCE ' .. (text ~= '' and text or 'none'));
+            if text ~= '' then state.status = 'Sealed by the game (skipped): ' .. text; end
+        end
+    end
 end);
 
 -- Only finish on an incoming action event from our own character.
--- No arbitrary timer: if the server never reports completion, the pending
--- action remains visible and the user can manually reset it in the GUI.
+-- tick_defaults recovers if the completion event never arrives.
 ashita.events.register('packet_in', 'gearmaster_action_in', function(e)
-    if e.id ~= 0x28 or not state.autoEquip or not state.pendingAction then return; end
+    if e.id ~= 0x28 or not state.autoEquip or not state.pendingAction or state.pendingAction.prepared then return; end
     local data = e.data_modified or e.data;
     if type(data) ~= 'string' or #data < 12 then return; end
     local me = player_server_id();
     if not me or le_u32(data, 0x05) ~= me then return; end
     local category = action_category(data);
+    if state.pendingAction.hold then
+        if category == 8 or category == 4 then state.cancelHold('other spell event'); end
+        return;
+    end
     local kind = state.pendingAction.kind;
+    -- Own spell (8) or ranged attack (12) interrupted: param 28787. Without this the
+    -- precast/midcast set would stay on until the timeout.
+    if ((kind == 'Spell' and category == 8) or (kind == 'Ranged' and category == 12))
+        and state.bitsLE(data, 86, 16) == 28787 then
+        local name = state.pendingAction.name;
+        state.log('INTERRUPTED ' .. tostring(name));
+        state.pendingAction, state.lastDefault = nil, nil;
+        state.timeoutNote = tostring(name) .. ' interrupted. Default rules resumed.';
+        state.returnStatus = state.timeoutNote;
+        apply_default(true);
+        return;
+    end
     if kind == 'Spell' then
         state.spellDebug = ('Own spell action packet category: %s'):format(tostring(category));
     end
     -- FFXI action category 8 denotes the spell's casting-start animation.
     -- Switch to Midcast only for our own pending spell, never on another player's cast.
-    if kind == 'Spell' and category == 8 and state.pendingAction.phase == 'Precast' then
+    if ((kind == 'Spell' and category == 8) or (kind == 'Ranged' and category == 12))
+        and state.pendingAction.phase == 'Precast' then
         local pending = state.pendingAction;
+        if not pending.midSent then state.recordPhase(kind == 'Ranged' and 'Preshot' or 'Precast'); end
         pending.phase = 'Midcast';
-        if pending.midcastSet then
-            if equip_named_set(pending.midcastSet) then
+        pending.deadline = os.clock() + (kind == 'Ranged' and 8 or state.castWindow(pending));
+        state.log((kind == 'Ranged' and 'SHOT START ' or 'CAST START ') .. tostring(pending.name));
+        pending.castStartAt = os.clock();
+        if pending.midcastSet and not pending.midSent and kind == 'Ranged' then
+            if equip_named_set(pending.midcastSet, 'Midshot') then state.returnStatus = 'Ranged midshot'; end
+        elseif kind == 'Spell' and pending.late then
+            -- v1.8.0: classic mode puts the interim set on now; both modes plan the late swap.
+            if not pending.precision and type(pending.interim) == 'string' and state.sets[pending.interim] then
+                equip_named_set(pending.interim, 'Interim');
+            end
+            state.planMidcast(pending, pending.castStartAt);
+        elseif pending.midcastSet and not pending.midSent then
+            if equip_named_set(pending.midcastSet, 'Midcast') then
                 state.returnStatus = 'Spell midcast: ' .. pending.name;
             end
         end
@@ -2567,9 +5832,22 @@ ashita.events.register('packet_in', 'gearmaster_action_in', function(e)
     end
     local complete = (kind == 'Weaponskill' and category == 3)
         or (kind == 'Spell' and category == 4)
+        or (kind == 'Ranged' and category == 2)
+        or (kind == 'Item' and category == 5)
         or ((kind == 'Job Ability' or kind == 'Pet Ability')
             and (category == 6 or category == 14 or category == 15));
     if complete then
+        state.log('COMPLETE ' .. tostring(kind) .. ' ' .. tostring(state.pendingAction.name));
+        if kind == 'Spell' then
+            state.recordPhase('Midcast');
+            local p = state.pendingAction;
+            if p.castStartAt then
+                local took = os.clock() - p.castStartAt;
+                state.rememberCastTime(p.spellId, took);
+                if p.late then state.log(('CAST TIME %s %.2f s (midcast %s)'):format(p.name, took, p.midDone and 'on' or 'NOT on yet')); end
+            end
+        end
+        if kind == 'Ranged' then state.recordPhase('Midshot'); end
         state.pendingAction = nil;
         state.lastDefault = nil;
         apply_default(true);
@@ -2586,9 +5864,10 @@ local function draw_default_settings(simpleOnly)
     end
     if type(state.defaults[job]) ~= 'table' then state.defaults[job] = {}; end
     local cfg = state.defaults[job];
-    for _, mode in ipairs({ 'Idle', 'Engaged' }) do
+    for _, mode in ipairs({ 'Idle', 'Engaged', 'Resting' }) do
         local selected = cfg[mode] or '(none)';
-        if imgui.BeginCombo((mode == 'Engaged' and 'TP / Engaged' or 'Idle') .. '##default_' .. mode, selected) then
+        local label = mode == 'Engaged' and 'TP / Engaged' or (mode == 'Resting' and 'Resting (/heal)' or 'Idle');
+        if imgui.BeginCombo(label .. '##default_' .. mode, selected) then
             if imgui.Selectable('(none)', selected == '(none)') then
                 cfg[mode] = nil; gm_save_or_warn(); state.lastDefault = nil;
             end
@@ -2636,7 +5915,7 @@ local function draw_default_settings(simpleOnly)
         gm_save_or_warn(); state.tpCandidate = '';
     end
     if imgui.CollapsingHeader('ADVANCED  /  Commands & aftercast##gm_default_advanced') then
-        imgui.TextWrapped('Commands: /gm tp next | /gm tp list | /gm tp <set name> | /gm overlay');
+        imgui.TextWrapped('Commands: /gm help | /gm auto on|off | /gm set <set> [seconds] | /gm set off | /gm equip <slot> <item> | /gm mode <name> [value] | /gm tp next|list|<set> | /gm lock <slot> | /gm unlock <slot|all> | /gm naked | /gm lockstyle <set>|off | /gm precision on|off | /gm check | /gm cast <spell> <t> | /gm status | /gm env | /gm overlay | /gm batch on|off|all | /gm log on|off|clear');
         imgui.Text('Aftercast: ' .. state.returnStatus);
     end
     if state.pendingAction then
@@ -2798,20 +6077,179 @@ local function gm_action_tile(id, title, detail, width)
     if clicked then gm_action_page = id; gm_action_return_to_rules = false; end
 end
 
+-- v2.0.0: side navigation for the Action Manager -------------------------------
+state.actionNav = {
+    { 'EVERY DAY' },
+    { 'overview', 'Overview' }, { 'defaults', 'Idle & TP' }, { 'weaponskills', 'Weaponskills' },
+    { 'spells', 'Spells & Abilities' }, { 'pets', 'Pet Actions' }, { 'ranged', 'Ranged & Items' },
+    { 'SPECIAL CASES' },
+    { 'buffs', 'Buff Sets' }, { 'situations', 'Situations' }, { 'modes', 'Modes' }, { 'layers', 'Layers & Locks' },
+    { 'TOOLS' },
+    { 'rules', 'All my rules' }, { 'advanced', 'Advanced' },
+};
+
+function state.drawActionNav()
+    for _, item in ipairs(state.actionNav) do
+        if not item[2] then
+            imgui.Spacing();
+            imgui.TextColored({ 0.55, 0.62, 0.72, 1.0 }, ' ' .. item[1]);
+        else
+            local active = gm_action_page == item[1];
+            imgui.PushStyleColor(0, active and { 0.97, 0.84, 0.61, 1.0 } or { 0.87, 0.91, 0.95, 1.0 });
+            imgui.PushStyleColor(24, { 0.17, 0.13, 0.06, 1.0 }); -- Header (selected)
+            if imgui.Selectable((active and '> ' or '   ') .. item[2] .. '##gm_nav_' .. item[1], active) then
+                gm_action_page = item[1];
+                gm_action_return_to_rules = false;
+            end
+            imgui.PopStyleColor(2);
+        end
+    end
+end
+
+function state.drawActionManagerFrame(body)
+    imgui.BeginChild('gm_act_nav', { 215, 0 }, ImGuiChildFlags_Borders);
+    state.drawActionNav();
+    imgui.EndChild();
+    imgui.SameLine();
+    imgui.BeginChild('gm_act_main', { 0, 0 }, ImGuiChildFlags_None);
+    body();
+    imgui.EndChild();
+end
+
+-- Overview: what happens right now, a summary per area, and problems to fix.
+function state.drawActionsOverview()
+    local gold, dim, good, warn, bad, white = { 0.96, 0.79, 0.49, 1.0 }, { 0.66, 0.72, 0.80, 1.0 }, { 0.44, 0.82, 0.48, 1.0 },
+        { 0.90, 0.72, 0.36, 1.0 }, { 0.91, 0.47, 0.44, 1.0 }, { 1, 1, 1, 1 };
+    local job = state.activeJob or current_job();
+    local combat = combat_state() or 'Unknown';
+    local function toggle(label, on, id)
+        imgui.PushStyleColor(21, on and { 0.12, 0.29, 0.16, 1.0 } or { 0.20, 0.10, 0.10, 1.0 });
+        local c = imgui.Button(label .. (on and ': ON' or ': OFF') .. '##' .. id);
+        imgui.PopStyleColor(1);
+        return c;
+    end
+    if toggle('AUTO EQUIP', state.autoEquip, 'gm_ov_auto') then
+        state.autoEquip = not state.autoEquip;
+        state.timeoutNote, state.pendingAction, state.lastDefault = nil, nil, nil;
+    end
+    imgui.SameLine();
+    if toggle('PRECISION', state.precision, 'gm_ov_prec') then
+        state.precision = not state.precision;
+        if state.pendingAction and state.pendingAction.hold then state.cancelHold('timing mode changed'); end
+        save_overlay_settings();
+    end
+    imgui.SameLine();
+    imgui.TextColored(dim, '   Job ' .. tostring(job));
+    imgui.Spacing();
+
+    -- RIGHT NOW
+    imgui.BeginChild('gm_ov_now', { 0, 96 }, ImGuiChildFlags_Borders);
+    imgui.TextColored(gold, 'RIGHT NOW');
+    local wearing, because = '-', '-';
+    if job ~= 'Unknown' and combat ~= 'Unknown' then
+        local ok, name, buffRule, sit = pcall(state.pickDefault, job, combat);
+        if ok and name then
+            wearing = name;
+            because = sit and (sit.petAction and ('Pet move ' .. tostring(sit.name)) or sit.petOut and ('Pet out (' .. tostring(sit.name) .. ')')
+                or ('Situation ' .. tostring(sit.trigger or combat))) or buffRule and ('Buff ' .. tostring(buffRule.buffId)) or ('Normal ' .. combat .. ' set');
+        elseif ok then
+            because = 'no set chosen for ' .. combat;
+        end
+    end
+    local r = state.gearReport;
+    local gearText, gearColor = 'no check yet', dim;
+    if r then
+        local missing = #r.targets - r.confirmed;
+        gearText = missing <= 0 and ('all ' .. #r.targets .. ' slots OK') or (missing .. ' of ' .. #r.targets .. ' slots not confirmed');
+        gearColor = missing <= 0 and good or warn;
+    end
+    imgui.TextColored(dim, 'State'); imgui.SameLine(); imgui.Text(combat);
+    imgui.SameLine(0, 30); imgui.TextColored(dim, 'Wearing'); imgui.SameLine(); imgui.TextColored(gold, wearing);
+    imgui.SameLine(0, 30); imgui.TextColored(dim, 'Because'); imgui.SameLine(); imgui.Text(because);
+    imgui.SameLine(0, 30); imgui.TextColored(dim, 'Gear'); imgui.SameLine(); imgui.TextColored(gearColor, gearText);
+    imgui.TextColored(dim, 'Last action: ' .. tostring(state.lastAction or '-') .. (state.returnStatus and ('   |   ' .. state.returnStatus) or ''));
+    imgui.EndChild();
+    imgui.Spacing();
+
+    -- Summary cards
+    local cfg = type(state.defaults[job]) == 'table' and state.defaults[job] or {};
+    local function count(pred)
+        local n, names = 0, {};
+        for _, rr in ipairs(state.actions) do
+            if ((rr.job or 'Any') == 'Any' or rr.job == job) and pred(rr) then
+                n = n + 1;
+                if #names < 3 and type(rr.name) == 'string' then names[#names + 1] = rr.name == '*' and 'all' or rr.name; end
+            end
+        end
+        return n, table.concat(names, ', ');
+    end
+    local wsN, wsNames = count(function(rr) return rr.actionType == 'Weaponskill'; end);
+    local spN, spNames = count(function(rr) return rr.actionType == 'Spell' or rr.actionType == 'Job Ability' or rr.actionType == 'Ability' or rr.actionType == 'Pet Ability'; end);
+    local petN = #state.petPageRules(job) + ((cfg.PetIdle or cfg.PetEngaged) and 1 or 0);
+    local buffN = 0;
+    for _, b in ipairs(state.buffRules or {}) do if (b.job or 'Any') == 'Any' or b.job == job then buffN = buffN + 1; end end
+    local sits = type(cfg.Situations) == 'table' and cfg.Situations or {};
+    local actSit = job ~= 'Unknown' and state.situationForState(job, combat_state() or 'Idle') or nil;
+    local setCount = (cfg.Idle and 1 or 0) + (cfg.Engaged and 1 or 0) + (cfg.Resting and 1 or 0);
+    local cards = {
+        { 'defaults', 'IDLE & TP', ('Idle: %s  TP: %s  Rest: %s'):format(cfg.Idle or '-', cfg.Engaged or '-', cfg.Resting or '-'), setCount .. ' of 3 set' },
+        { 'weaponskills', 'WEAPONSKILLS', wsN > 0 and wsNames or 'nothing yet', wsN .. ' rules' },
+        { 'spells', 'SPELLS & ABILITIES', spN > 0 and spNames or 'nothing yet', spN .. ' rules' },
+        { 'pets', 'PET ACTIONS', petN > 0 and (petN .. ' rules') or 'nothing yet', state.petAction and 'active now' or (state.petName() and 'pet is out' or 'no pet out') },
+        { 'buffs', 'BUFF SETS', buffN > 0 and (buffN .. ' buffs with own sets') or 'nothing yet', buffN .. ' rules' },
+        { 'situations', 'SITUATIONS', #sits > 0 and (#sits .. ' situations') or 'nothing yet', actSit and ('active: ' .. tostring(actSit.set)) or 'none active' },
+    };
+    local avail = imgui.GetContentRegionAvail();
+    local aw = tonumber(type(avail) == 'table' and (avail.x or avail[1]) or avail) or 900;
+    local cw = math.max(180, math.floor((aw - 24) / 3));
+    for i, c in ipairs(cards) do
+        if (i - 1) % 3 ~= 0 then imgui.SameLine(); end
+        imgui.PushStyleColor(21, { 0.04, 0.09, 0.16, 1.0 });
+        imgui.PushStyleColor(5, { 0.54, 0.42, 0.21, 1.0 });
+        local short = c[3];
+        local maxChars = math.max(16, math.floor(cw / 7.5) - 2);
+        if #short > maxChars then short = short:sub(1, maxChars - 3) .. '...'; end
+        if imgui.Button(('%s\n%s\n%s##gm_ov_card_%s'):format(c[2], short, c[4], c[1]), { cw, 72 }) then
+            gm_action_page = c[1];
+        end
+        imgui.PopStyleColor(2);
+    end
+    imgui.Spacing();
+
+    -- Needs attention
+    local problems = {};
+    for _, pr in ipairs(state.checkSets()) do
+        problems[#problems + 1] = { color = bad, text = ('Set "%s": %s is saved under %s (belongs to %s)'):format(pr.set, pr.item, pr.slot, pr.belongs), set = pr.set };
+    end
+    if r and type(r.issues) == 'table' then
+        for _, line in ipairs(r.issues) do problems[#problems + 1] = { color = warn, text = tostring(line) }; end
+    end
+    if not state.autoEquip then problems[#problems + 1] = { color = warn, text = 'Auto equip is OFF: no automatic swaps.' }; end
+    imgui.BeginChild('gm_ov_attention', { 0, math.min(220, 40 + 24 * math.max(1, #problems)) }, ImGuiChildFlags_Borders);
+    imgui.TextColored(gold, 'NEEDS ATTENTION');
+    if #problems == 0 then imgui.TextColored(good, 'Nothing - everything looks fine.'); end
+    for i, pr in ipairs(problems) do
+        if i > 8 then imgui.TextColored(dim, ('... and %d more'):format(#problems - 8)); break; end
+        imgui.TextColored(pr.color, 'o');
+        imgui.SameLine();
+        imgui.Text(pr.text);
+        if pr.set and state.sets[pr.set] then
+            imgui.SameLine();
+            if imgui.SmallButton('Open set##gm_ov_fix_' .. i) then
+                state.activePage = 'Saved Sets';
+                state.selectedSet = pr.set;
+            end
+        end
+    end
+    imgui.EndChild();
+end
+
 local function gm_action_page_header(title, description)
     if gm_action_return_to_rules and (gm_action_page == 'spells' or gm_action_page == 'weaponskills' or gm_action_page == 'buffs') then
-        if imgui.Button('< BACK TO SAVED RULES##gm_action_back_rules') then
+        if imgui.Button('< BACK TO ALL MY RULES##gm_action_back_rules') then
             gm_action_page = 'rules';
             gm_action_return_to_rules = false;
         end
-        imgui.SameLine();
-        if imgui.Button('OVERVIEW##gm_action_back_home') then
-            gm_action_page = 'overview';
-            gm_action_return_to_rules = false;
-        end
-    elseif imgui.Button('< BACK TO OVERVIEW##gm_action_back') then
-        gm_action_page = 'overview';
-        gm_action_return_to_rules = false;
     end
     imgui.Spacing();
     imgui.TextColored({ 0.99, 0.79, 0.39, 1.0 }, title);
@@ -2823,12 +6261,15 @@ end
 local function draw_action_manager()
     state.activeJob = current_job();
     if gm_action_page == 'overview' then
+        state.drawActionsOverview();
+        if true then return; end
         local cfg = state.defaults[state.activeJob] or {};
         local ruleCount = 0;
         for _, r in ipairs(state.actions) do if (r.job or 'Any') == state.activeJob then ruleCount = ruleCount + 1; end end
         for _, r in ipairs(state.buffRules) do if (r.job or 'Any') == state.activeJob then ruleCount = ruleCount + 1; end end
         imgui.TextColored({ 0.96, 0.79, 0.48, 1.0 }, 'ROYAL ACTION CENTER');
         imgui.TextColored({ 0.66, 0.77, 0.87, 1.0 }, 'Manage automatic equipment rules for your current job.');
+        state.gearDetails();
         imgui.Spacing();
         gm_action_caption('JOB  /', state.activeJob);
         imgui.SameLine();
@@ -2837,6 +6278,7 @@ local function draw_action_manager()
         imgui.PushStyleColor(21, state.autoEquip and { 0.26, 0.33, 0.16, 1.0 } or { 0.15, 0.20, 0.30, 1.0 });
         if imgui.Button(state.autoEquip and 'AUTO EQUIP: ON##gm_action_auto' or 'AUTO EQUIP: OFF##gm_action_auto') then
             state.autoEquip = not state.autoEquip;
+            state.timeoutNote = nil;
             state.pendingAction = nil;
             state.lastDefault = nil;
         end
@@ -2857,6 +6299,13 @@ local function draw_action_manager()
         gm_action_tile('rules', 'MY SAVED RULES', 'Browse and edit saved rules', tileWidth);
         imgui.SameLine();
         gm_action_tile('advanced', 'ADVANCED', 'TP variants and diagnostics', tileWidth);
+        gm_action_tile('layers', 'LAYERS & LOCKS', 'Overlay sets and slot locks', tileWidth);
+        imgui.SameLine();
+        gm_action_tile('situations', 'SITUATIONS', 'Weather, day, HP/MP/TP, modes ...', tileWidth);
+        gm_action_tile('ranged', 'RANGED & ITEMS', 'Preshot, midshot and item use', tileWidth);
+        imgui.SameLine();
+        gm_action_tile('modes', 'MODES', 'Your own switches for macros', tileWidth);
+        gm_action_tile('pets', 'PET ACTIONS', 'Gear while your pet uses a move', tileWidth);
         imgui.Spacing();
         imgui.Separator();
         imgui.TextColored({ 0.96, 0.79, 0.48, 1.0 }, 'SYSTEM STATUS');
@@ -2869,8 +6318,76 @@ local function draw_action_manager()
         draw_default_settings(true);
         return;
     end
+    if gm_action_page == 'situations' then
+        gm_action_page_header('SITUATIONS', 'Equipment that depends on weather, day, HP/MP/TP, subjob, zone or target.');
+        state.drawSituations();
+        return;
+    end
+    if gm_action_page == 'layers' then
+        gm_action_page_header('LAYERS & LOCKS', 'Build small overlay sets on top of a base set, and lock slots.');
+        state.drawLayers();
+        return;
+    end
+    if gm_action_page == 'ranged' then
+        gm_action_page_header('RANGED & ITEMS', 'Equipment for ranged attacks and for using items.');
+        state.drawRangedItems();
+        return;
+    end
+    if gm_action_page == 'pets' then
+        gm_action_page_header('PET ACTIONS', 'Blood Pacts, Ready moves, automaton and luopan actions.');
+        state.drawPetActions();
+        return;
+    end
+    if gm_action_page == 'modes' then
+        gm_action_page_header('MODES', 'Create your own switches and change them with a macro.');
+        state.drawModes();
+        return;
+    end
     if gm_action_page == 'advanced' then
-        gm_action_page_header('ADVANCED', 'TP variants, aftercast and diagnostic information.');
+        gm_action_page_header('ADVANCED', 'Timing, TP variants, aftercast and diagnostic information.');
+        imgui.TextColored({ 0.96, 0.79, 0.49, 1.0 }, 'TIMING');
+        local prec = { state.precision ~= false };
+        if imgui.Checkbox('Precision mode (recommended)##gm_precision', prec) then
+            state.precision = prec[1];
+            if state.pendingAction and state.pendingAction.hold then state.cancelHold('timing mode changed'); end
+            save_overlay_settings();
+        end
+        imgui.TextWrapped(state.precision
+            and 'ON: every action waits a moment, the gear is sent first, then the action, then the Midcast/Midshot set - in this order, like LuAshitacast. Weaponskill and ability sets are guaranteed to be on before the server uses them.'
+            or 'OFF: classic 1.5.1 timing. Weaponskill and ability gear is sent right after the action; Midcast follows when the server reports the cast start.');
+        local lead = { state.midLead or 0.8 };
+        imgui.PushItemWidth(220);
+        if imgui.SliderFloat('Late midcast: seconds before the end##gm_midlead', lead, 0.3, 2.5, '%.1f s') then
+            state.midLead = math.floor(lead[1] * 10 + 0.5) / 10;
+            save_overlay_settings();
+        end
+        imgui.PopItemWidth();
+        imgui.TextWrapped('Only for spells with "Swap Midcast just before the spell finishes". Higher = safer with lag. 0.8 s works for most connections.');
+        local ao = { state.autoOrder ~= false };
+        if imgui.Checkbox('HP/MP-safe swap order (recommended)##gm_autoorder', ao) then
+            state.autoOrder = ao[1];
+            save_overlay_settings();
+        end
+        imgui.TextWrapped('Weapons first, then gear that adds HP/MP before gear that removes it, so your current HP/MP is not cut off while swapping. Per slot you can force "Early" or "Late" in Saved Sets > Edit set.');
+        local batchLabels = { [true] = 'Precast + changes of 9+ slots (default)', [false] = 'Off (one packet per slot)', all = 'All changes of 2+ slots (experiment)' };
+        if imgui.BeginCombo('Set packet (0x51)##gm_batch', batchLabels[state.equipBatch] or batchLabels[true]) then
+            for _, v in ipairs({ true, false, 'all' }) do
+                if imgui.Selectable(batchLabels[v], state.equipBatch == v) then state.equipBatch = v; save_overlay_settings(); end
+            end
+            imgui.EndCombo();
+        end
+        imgui.Spacing();
+        imgui.TextColored({ 0.96, 0.79, 0.49, 1.0 }, 'SET CHECK');
+        local problems = state.checkSets();
+        if #problems == 0 then
+            imgui.TextColored({ 0.55, 0.88, 0.55, 1.0 }, 'All items are saved in slots where they can be worn.');
+        else
+            imgui.TextColored({ 0.90, 0.50, 0.45, 1.0 }, ('%d item(s) cannot be worn where they are saved - fix them in Saved Sets > EDIT SET:'):format(#problems));
+            for _, pr in ipairs(problems) do
+                imgui.Text(('  %s  /  %s:  %s   (belongs to %s)'):format(pr.set, pr.slot, pr.item, pr.belongs));
+            end
+        end
+        imgui.Spacing();
         draw_default_settings();
         imgui.Separator();
         imgui.Text('Last detected action: ' .. state.lastAction);
@@ -2917,13 +6434,15 @@ local function draw_action_manager()
             for _, key in ipairs(order) do
                 local group = groups[key];
                 local pre, mid, regular = nil, nil, nil;
+                local midRule;
                 for _, item in ipairs(group.entries) do
                     if item.rule.phase == 'Precast' then pre = item.rule.set;
-                    elseif item.rule.phase == 'Midcast' then mid = item.rule.set;
+                    elseif item.rule.phase == 'Midcast' then mid = item.rule.set; midRule = item.rule;
                     else regular = item.rule.set; end
                 end
                 local subtitle = group.kind == 'Spell'
-                    and ('Precast: ' .. (pre or '-') .. '  |  Midcast: ' .. (mid or '-'))
+                    and ('Precast: ' .. (pre or '-') .. '  |  Midcast: ' .. (mid or '-') .. ((midRule and midRule.late) and ' (late)' or ''))
+                    or group.kind == 'Ranged' and ('Preshot: ' .. (pre or '-') .. '  |  Midshot: ' .. (mid or '-'))
                     or ('Equipment: ' .. (regular or (group.entries[1].rule.set or '-')));
                 local title = group.name .. '  /  ' .. group.kind .. '##gm_library_tile_' .. (shared and 's' or 'j') .. key;
                 imgui.PushStyleColor(21, { 0.075, 0.14, 0.23, 1.0 });
@@ -2944,10 +6463,16 @@ local function draw_action_manager()
                         state.actionType = group.kind;
                         state.actionName[1] = group.name;
                         state.selectedJob = rule.job or 'Any';
-                        if group.kind == 'Spell' then
+                        if group.kind == 'Pet Action' or rule.scope == 'abilityType' then
+                            gm_action_page = 'pets';
+                        elseif group.kind == 'Ranged' or group.kind == 'Item' then
+                            gm_action_page = 'ranged';
+                        elseif group.kind == 'Spell' then
                             state.spellRuleScope = group.scope == 'group' and 'Spell group' or 'Specific spell';
                             if group.scope == 'group' then state.spellRuleGroup = group.name; end
                             state.spellPrecastSet = pre or '';
+                            state.spellMidLate = { midRule ~= nil and midRule.late == true };
+                            state.spellInterim = midRule and midRule.interim or '';
                             state.spellMidcastSet = mid or '';
                             gm_action_page = 'spells';
                         else
@@ -3152,6 +6677,18 @@ local function draw_action_manager()
         end
         spell_set_combo('Precast set', 'spellPrecastSet');
         spell_set_combo('Midcast set', 'spellMidcastSet');
+        state.spellMidLate = state.spellMidLate or { false };
+        state.spellInterim = state.spellInterim or '';
+        if state.spellMidcastSet ~= '' then
+            imgui.Checkbox('Swap Midcast just before the spell finishes##gm_mid_late', state.spellMidLate);
+            if imgui.IsItemHovered() then
+                imgui.SetTooltip('GearMaster measures the real cast time of this spell and puts the Midcast set on shortly before the end (Advanced > lead time). The first cast after loading uses the normal timing while it measures.');
+            end
+            if state.spellMidLate[1] then
+                spell_set_combo('Interim set (worn during the cast)', 'spellInterim');
+                imgui.TextColored({ 0.62, 0.72, 0.84, 1.0 }, 'Optional, e.g. a damage-taken or spell-interruption set. None = the Precast set stays on.');
+            end
+        end
     else
         imgui.PushItemWidth(260);
         local currentSet = state.actionSet;
@@ -3200,6 +6737,12 @@ end
 local function assign_selected()
     if state.selectedItem == nil then
         state.status = 'Select an item first.';
+        return;
+    end
+    local slotNo = slot_index[state.selectedSlot];
+    if slotNo and not state.itemFits(state.selectedItem.id, slotNo) then
+        state.status = ('%s cannot be worn in %s (it belongs to %s).'):format(tostring(state.selectedItem.name),
+            state.selectedSlot, state.fitSlotsText(state.selectedItem.id));
         return;
     end
     local set = ensure_set(state.selectedSet);
@@ -3462,7 +7005,7 @@ local function gm_draft_dirty()
         local a, b = original[slot], state.libraryDraft[slot];
         if (a == nil) ~= (b == nil) then return true; end
         if a and b then
-            for _, key in ipairs({ 'id', 'name', 'container', 'containerId', 'index' }) do
+            for _, key in ipairs({ 'id', 'name', 'container', 'containerId', 'index', 'empty', 'priority' }) do
                 if a[key] ~= b[key] then return true; end
             end
         end
@@ -3479,6 +7022,15 @@ local function gm_commit_draft()
         or not gm_character or state.libraryDraftCharacter ~= gm_character then
         state.status = 'Editor belongs to another character or no set is selected. Reopen this set.';
         return false;
+    end
+    for slot = 0, 15 do
+        local key = state.slotNameList[slot];
+        local entry = state.libraryDraft[key];
+        if type(entry) == 'table' and not entry.empty and type(entry.id) == 'number' and not state.itemFits(entry.id, slot) then
+            state.status = ('Not saved: %s cannot be worn in %s (it belongs to %s). Change or clear that slot first.'):format(
+                tostring(entry.name or entry.id), key, state.fitSlotsText(entry.id));
+            return false;
+        end
     end
     local old = state.sets[name];
     state.sets[name] = state.libraryDraft;
@@ -4035,7 +7587,7 @@ local function draw_set_editor()
         import_equipped_as_new_set();
     end
     imgui.Spacing();
-    if imgui.Button(gm_catalog_open and '[-]  Equipment Catalog einklappen##gm_catalog_toggle' or '[+]  Equipment Catalog oeffnen##gm_catalog_toggle') then
+    if imgui.Button(gm_catalog_open and '[-]  Hide equipment catalog##gm_catalog_toggle' or '[+]  Show equipment catalog##gm_catalog_toggle') then
         gm_catalog_open = not gm_catalog_open;
     end
     gm_png_control_skin('toggle');
@@ -4195,9 +7747,9 @@ local function draw_set_editor()
             local x1, y1 = imgui.GetItemRectMin();
             local x2, y2 = imgui.GetItemRectMax();
             if type(x1) == 'table' then
-                local mn, mx = x1, y1;
+                local mn, mx = x1, x2;
                 x1, y1 = mn.x or mn[1], mn.y or mn[2];
-                x2, y2 = mx.x or mx[1], mx.y or mx[2];
+                if type(mx) == 'table' then x2, y2 = mx.x or mx[1], mx.y or mx[2]; end
             end
             if type(x1) == 'number' and type(y1) == 'number' and type(y2) == 'number' and (gm_png_get(slot) ~= nil or (state.equipmentIconMode == 'FFXI item icons' and entry and entry.id)) then
                 gm_slot_png_overlays[#gm_slot_png_overlays + 1] = { slot, x1, y1, y2, entry and entry.id or nil, state.equipmentIconMode == 'FFXI item icons' };
@@ -4295,6 +7847,14 @@ local function draw_set_editor()
     if imgui.Button('Clear slot') then
         if set then set[state.selectedSlot] = nil; state.status = 'Slot cleared (save to persist).'; end
     end
+    imgui.SameLine();
+    if imgui.Button('Take off##setmaker_empty') then
+        if set then
+            set[state.selectedSlot] = { id = 65535, empty = true, name = '(take off)' };
+            state.status = state.selectedSlot .. ' will be emptied when this set is worn (save to persist).';
+        end
+    end
+    if imgui.IsItemHovered() then imgui.SetTooltip('Empty this slot when the set is worn (e.g. Sub for two-handed weapons).'); end
     gm_png_control_skin('button_normal');
     gm_fantasy_action_accent(false);
     imgui.SameLine();
@@ -4643,11 +8203,406 @@ ashita.events.register('load', 'gearmaster_load', function()
     state.items = {};
 end);
 
+-- v1.6.0 MACRO COMMANDS -------------------------------------------------------
+function state.say(text) print('[GearMaster] ' .. text); end
+
+-- v1.9.0 SMART CAST ---------------------------------------------------------------
+-- /gm cast Cure IV <t>  ->  casts the highest tier from the one you name downwards
+-- that you know, that is ready (no recast) and that your MP can pay for.
+-- The finished /ma command goes through GearMaster's normal precast/midcast rules.
+state.romanTiers = { 'I', 'II', 'III', 'IV', 'V', 'VI' };
+state.castTargets = { t = true, me = true, st = true, stpc = true, stnpc = true, stal = true, stpt = true,
+    bt = true, lastst = true, ht = true, ft = true, scan = true,
+    p0 = true, p1 = true, p2 = true, p3 = true, p4 = true, p5 = true,
+    a10 = true, a11 = true, a12 = true, a13 = true, a14 = true, a15 = true,
+    a20 = true, a21 = true, a22 = true, a23 = true, a24 = true, a25 = true };
+
+-- Returns nil if the current main or sub job level can cast the spell, else a short reason.
+-- Unknown data never blocks.
+function state.spellLevelNeed(res)
+    local req = res and res.LevelRequired;
+    if req == nil then return nil; end
+    local function at(job)
+        local v;
+        pcall(function()
+            -- Ashita lists are 1-based (index = job id + 1); a plain 0-based table is accepted too.
+            local zero;
+            pcall(function() zero = req[0]; end);
+            if zero ~= nil then v = req[job]; else v = req[job + 1]; end
+        end);
+        v = tonumber(v);
+        if not v or v <= 0 then return nil; end
+        return math.min(v, 99); -- job point spells: only at 99
+    end
+    local mainJob, subJob, mainLv, subLv;
+    pcall(function()
+        local pl = AshitaCore:GetMemoryManager():GetPlayer();
+        mainJob, subJob, mainLv, subLv = pl:GetMainJob(), pl:GetSubJob(), pl:GetMainJobLevel(), pl:GetSubJobLevel();
+    end);
+    if not mainJob or not mainLv then return nil; end
+    local needMain, needSub = at(mainJob), subJob and at(subJob) or nil;
+    if not needMain and not needSub then
+        -- No level for either job: only say so if the data is clearly readable.
+        local readable = false;
+        pcall(function() readable = req[1] ~= nil or req[0] ~= nil; end);
+        return readable and 'not for this job' or nil;
+    end
+    if needMain and mainLv >= needMain then return nil; end
+    if needSub and (subLv or 0) >= needSub then return nil; end
+    return ('needs level %d (you are %d)'):format(needMain or needSub, mainLv);
+end
+
+function state.spellCheck(name, mp, freeMp)
+    local res;
+    pcall(function() res = resources:GetSpellByName(name, 0); end);
+    if not res or not res.Index and not res.Id then return nil, 'unknown'; end
+    local id = tonumber(res.Index or res.Id);
+    local real = res.Name and (res.Name[1] or res.Name[0]) or name;
+    local known = true;
+    pcall(function() known = AshitaCore:GetMemoryManager():GetPlayer():HasSpell(id) ~= false; end);
+    if not known then return nil, 'not learned', real; end
+    -- v1.9.1: level needed for main or sub job, at the CURRENT level (Level Sync, level caps).
+    local need = state.spellLevelNeed(res);
+    if need then return nil, need, real; end
+    local timer = 0;
+    pcall(function() timer = tonumber(AshitaCore:GetMemoryManager():GetRecast():GetSpellTimer(id)) or 0; end);
+    if timer > 0 then return nil, ('recast %.1f s'):format(timer / 60), real; end
+    local cost = tonumber(res.ManaCost or res.MPCost or res.MpCost) or 0;
+    if not freeMp and mp and cost > mp then return nil, ('needs %d MP'):format(cost), real; end
+    return real, nil, real;
+end
+
+function state.smartCast(text)
+    text = tostring(text or ''):gsub('[%c]', ' ');
+    local target = '<t>';
+    local tag = text:match('(<[%w]+>)%s*$');
+    if tag then
+        if not state.castTargets[tag:sub(2, -2):lower()] then
+            state.say('Unknown target ' .. tag .. '. Use e.g. <t>, <me>, <st>, <stpc>, <bt>, <p1>.');
+            return;
+        end
+        target = tag:lower();
+        text = text:gsub('%s*<[%w]+>%s*$', '');
+    end
+    local name = text:gsub('"', ''):match('^%s*(.-)%s*$');
+    if name == '' then
+        state.say('Usage: /gm cast Cure IV <t>   (steps down to Cure III, II, I if MP or recast does not allow it)');
+        return;
+    end
+    local base, roman = name:match('^(.-)%s+([IVX]+)$');
+    local top = 1;
+    if base then
+        for i, r in ipairs(state.romanTiers) do if r == roman:upper() then top = i; end end
+    else
+        base = name;
+    end
+    local mp, freeMp;
+    pcall(function() mp = AshitaCore:GetMemoryManager():GetParty():GetMemberMP(0); end);
+    pcall(function()
+        for _, b in ipairs(AshitaCore:GetMemoryManager():GetPlayer():GetBuffs() or {}) do
+            if b == 47 or b == 229 then freeMp = true; end -- Manafont, Manawell
+        end
+    end);
+    local skipped = {};
+    for tier = top, 1, -1 do
+        local try = tier == 1 and base or (base .. ' ' .. state.romanTiers[tier]);
+        local ok, why, real = state.spellCheck(try, mp, freeMp);
+        if not ok and why == 'unknown' and tier == 1 then
+            ok, why, real = state.spellCheck(base .. ' I', mp, freeMp);
+        end
+        if ok then
+            if #skipped > 0 then state.say(('%s instead (%s).'):format(ok, table.concat(skipped, ', '))); end
+            state.log(('SMART CAST %s -> %s %s'):format(name, ok, target));
+            pcall(function() AshitaCore:GetChatManager():QueueCommand(1, ('/ma "%s" %s'):format(ok, target)); end);
+            return;
+        end
+        if why ~= 'unknown' then skipped[#skipped + 1] = (real or try) .. ': ' .. why; end
+    end
+    if #skipped == 0 then
+        state.say('Unknown spell: ' .. name);
+    else
+        state.say('Nothing to cast - ' .. table.concat(skipped, ', ') .. '.');
+    end
+end
+
+function state.findSet(name)
+    if type(name) ~= 'string' or name == '' then return nil; end
+    if state.sets[name] then return name; end
+    local lname = name:lower();
+    for key in pairs(state.sets) do if key:lower() == lname then return key; end end
+    return nil;
+end
+
+function state.findItemByName(itemName)
+    local want = tostring(itemName or ''):lower():match('^%s*(.-)%s*$');
+    if want == '' then return nil; end
+    for _, container in ipairs(containers) do
+        local found;
+        pcall(function()
+            local maximum = inventory:GetContainerCountMax(container.id) or 80;
+            for pos = 1, maximum do
+                local item = inventory:GetContainerItem(container.id, pos);
+                if item and (item.Count or 0) > 0 and (item.Id or 0) > 0 and item.Id < 65535 then
+                    local res = resources:GetItemById(item.Id);
+                    local n = res and res.Name and (res.Name[1] or res.Name[0]);
+                    if type(n) == 'string' and n:lower() == want then found = { bag = container.id, idx = pos, id = tonumber(item.Id), name = n }; return; end
+                end
+            end
+        end);
+        if found then return found; end
+    end
+    return nil;
+end
+
+function state.printHelp()
+    local lines = {
+        '/gm                      open or close the menu',
+        '/gm auto on|off          Auto Equip on / off (no argument = toggle)',
+        '/gm set <set> [seconds]  wear a set now; with seconds: hold it (rules paused)',
+        '/gm set off              end a set hold',
+        '/gm equip <slot> <item>  wear one item now (item "remove" empties the slot)',
+        '/gm mode                 list modes; /gm mode <name> = next value; /gm mode <name> <value>',
+        '/gm tp next|list|<set>   switch TP variants',
+        '/gm lock|unlock <slot|ears|rings|weapons|armor|all>   /gm locks',
+        '/gm naked                take everything off (Auto Equip turns off)',
+        '/gm lockstyle <set>|off  lockstyle from a saved set (Main..Feet)',
+        '/gm precision on|off     LuAshitacast packet order (recommended: on)',
+        '/gm check                find items saved in a slot where they cannot be worn',
+        '/gm cast Cure IV <t>     cast the highest tier your MP and recast allow (IV, III, II, I)',
+        '/gm status  /gm env  /gm overlay  /gm log on|off|clear  /gm batch on|off|all',
+    };
+    for _, l in ipairs(lines) do state.say(l); end
+end
+
+function state.printStatus()
+    local job = current_job();
+    state.say(('v%s | Auto Equip %s | Precision %s | Job %s | %s'):format(addon.version, state.autoEquip and 'ON' or 'OFF',
+        state.precision and 'ON' or 'OFF (classic)', job, state.gearLabel()));
+    local modes = state.modesText(job);
+    if modes ~= '' then state.say('Modes: ' .. modes); end
+    local locks = state.lockList();
+    if locks ~= '' then state.say('Locked: ' .. locks); end
+    if (state.encumberedText or '') ~= '' then state.say('Sealed by the game: ' .. state.encumberedText); end
+    if state.forceUntil and os.clock() < state.forceUntil then
+        state.say(('Holding set %s for %.0f more seconds.'):format(tostring(state.forceSet), state.forceUntil - os.clock()));
+    end
+end
+
+function state.lockstyle(setName)
+    local flat = state.resolveSet(setName);
+    local packet = {};
+    for i = 1, 136 do packet[i] = 0; end
+    packet[0x05 + 1], packet[0x06 + 1] = 3, 1;
+    local count, claimed, scan = 0, {}, {};
+    for slot = 0, 8 do
+        local entry = flat[equipped_slot_map[slot]];
+        if type(entry) == 'table' and type(entry.id) == 'number' and not entry.empty then
+            local bag, idx = gm_find_saved_item(entry, claimed, scan);
+            if bag and idx then
+                claimed[bag * 256 + idx] = true;
+                local offset = 8 + count * 8 + 1;
+                packet[offset], packet[offset + 1], packet[offset + 2] = idx, slot, bag;
+                packet[offset + 4], packet[offset + 5] = entry.id % 256, math.floor(entry.id / 256);
+                count = count + 1;
+            end
+        end
+    end
+    if count == 0 then return 0; end
+    packet[0x04 + 1] = count;
+    local ok = pcall(function() AshitaCore:GetPacketManager():AddOutgoingPacket(0x53, packet); end);
+    return ok and count or 0;
+end
+
+-- Returns true when the sub command was handled.
+function state.command(sub, args)
+    local rest = table.concat(args, ' ', 3);
+    if sub == 'help' or sub == '?' then state.printHelp(); return true; end
+    if sub == 'status' then state.printStatus(); return true; end
+    if sub == 'check' then state.reportSetCheck(true); return true; end
+    if sub == 'cast' then state.smartCast(rest); return true; end
+    if sub == 'auto' then
+        local mode = (args[3] or ''):lower();
+        if mode == 'on' then state.autoEquip = true; elseif mode == 'off' then state.autoEquip = false;
+        else state.autoEquip = not state.autoEquip; end
+        state.timeoutNote, state.pendingAction, state.lastDefault = nil, nil, nil;
+        state.say('Auto Equip ' .. (state.autoEquip and 'ON' or 'OFF'));
+        return true;
+    end
+    if sub == 'precision' then
+        local mode = (args[3] or ''):lower();
+        if mode == 'on' then state.precision = true; elseif mode == 'off' then state.precision = false; end
+        if mode == 'on' or mode == 'off' then
+            if state.pendingAction and state.pendingAction.hold then state.cancelHold('timing mode changed'); end
+            save_overlay_settings();
+        end
+        state.say('Precision mode: ' .. (state.precision and 'ON (gear -> action -> midcast, like LuAshitacast)' or 'OFF (classic 1.5.1 timing)'));
+        return true;
+    end
+    if sub == 'mode' or sub == 'modes' then
+        local job = current_job();
+        if not args[3] then
+            local text = state.modesText(job);
+            state.say(text ~= '' and ('Modes (' .. job .. '): ' .. text) or ('No modes for ' .. job .. '. Create them in Action Manager > MODES.'));
+            return true;
+        end
+        local value = table.concat(args, ' ', 4);
+        local name, new = state.modeSet(job, args[3], value ~= '' and value or nil);
+        if name then
+            state.say(name .. ' -> ' .. new);
+            state.status = 'Mode ' .. name .. ': ' .. new;
+        else
+            state.say('Unknown mode or value: ' .. rest);
+        end
+        return true;
+    end
+    if sub == 'set' then
+        if (args[3] or ''):lower() == 'off' and not args[4] then
+            state.forceUntil, state.forceSet, state.lastDefault = nil, nil, nil;
+            state.say('Set hold ended.');
+            return true;
+        end
+        local seconds;
+        if #args >= 4 and tonumber(args[#args]) then seconds = tonumber(args[#args]); end
+        local name = seconds and table.concat(args, ' ', 3, #args - 1) or rest;
+        local key = state.findSet(name);
+        if not key then state.say('Set not found: ' .. tostring(name)); return true; end
+        if seconds and seconds > 0 then
+            state.forceUntil, state.forceSet = os.clock() + math.min(seconds, 3600), key;
+        end
+        if equip_named_set(key, 'Command') then
+            state.say(seconds and seconds > 0 and ('Wearing %s, held for %d seconds.'):format(key, seconds) or ('Wearing ' .. key .. '.'));
+        else
+            state.forceUntil, state.forceSet = nil, nil;
+            state.say('Could not equip ' .. key .. ': ' .. tostring(state.status));
+        end
+        return true;
+    end
+    if sub == 'equip' then
+        local list = args[3] and state.slotNames(args[3]) or nil;
+        local itemName = table.concat(args, ' ', 4);
+        if not list or #list ~= 1 or itemName == '' then
+            state.say('Usage: /gm equip <slot> <item name>   e.g. /gm equip ring1 Warp Ring   (item "remove" empties the slot)');
+            return true;
+        end
+        local slot = slot_index[list[1]];
+        if state.locks[list[1]] then state.say(list[1] .. ' is locked. /gm unlock ' .. list[1] .. ' first.'); return true; end
+        local worn = 0;
+        pcall(function() local eq = inventory:GetEquippedItem(slot); worn = eq and tonumber(eq.Index) or 0; end);
+        if itemName:lower() == 'remove' or itemName:lower() == 'empty' then
+            if worn > 0 then state.requestUnequip(slot, math.floor(worn / 256) % 256); end
+            state.say(list[1] .. ' emptied.');
+            return true;
+        end
+        local item = state.findItemByName(itemName);
+        if not item then state.say('Item not found in Inventory or Wardrobes: ' .. itemName); return true; end
+        for other = 0, 15 do
+            if other ~= slot then
+                local idx = 0;
+                pcall(function() local eq = inventory:GetEquippedItem(other); idx = eq and tonumber(eq.Index) or 0; end);
+                if idx == item.bag * 256 + item.idx then state.requestUnequip(other, item.bag); end
+            end
+        end
+        if state.requestSlot({ slot = slot, bag = item.bag, idx = item.idx, id = item.id }, os.clock()) then
+            state.say(('Equipping %s -> %s'):format(item.name, list[1]));
+        else
+            state.say('Could not equip ' .. item.name .. '.');
+        end
+        return true;
+    end
+    if sub == 'naked' then
+        state.autoEquip, state.pendingAction, state.lastDefault = false, nil, nil;
+        local n = 0;
+        for slot = 0, 15 do
+            if not state.locks[equipped_slot_map[slot]] then
+                local idx = 0;
+                pcall(function() local eq = inventory:GetEquippedItem(slot); idx = eq and tonumber(eq.Index) or 0; end);
+                if idx > 0 and state.requestUnequip(slot, math.floor(idx / 256) % 256) then n = n + 1; end
+            end
+        end
+        state.say(('Removed %d item(s). Auto Equip is OFF.'):format(n));
+        return true;
+    end
+    if sub == 'lockstyle' then
+        if (args[3] or ''):lower() == 'off' then
+            pcall(function() AshitaCore:GetChatManager():QueueCommand(1, '/lockstyle off'); end);
+            return true;
+        end
+        local key = state.findSet(rest);
+        if not key then state.say('Usage: /gm lockstyle <set name> | off'); return true; end
+        local n = state.lockstyle(key);
+        state.say(n > 0 and ('Lockstyle set from %s (%d slots).'):format(key, n) or ('No items of ' .. key .. ' found for lockstyle.'));
+        return true;
+    end
+    return false;
+end
+
 ashita.events.register('command', 'gearmaster_command', function(e)
     local args = e.command:args();
     if (#args == 0 or args[1]:lower() ~= '/gm') then return; end
     e.blocked = true;
     local sub = args[2] and args[2]:lower() or '';
+    if sub == 'fastcast' then
+        local mode = (args[3] or ''):lower();
+        if mode=='rules' or mode=='all' then
+            state.fastCastRulesOnly = mode=='rules';
+            if state.pendingAction and state.pendingAction.hold and state.pendingAction.precast.automatic
+                and state.fastCastRulesOnly then state.cancelHold('default disabled'); end
+        end
+        print('[GearMaster] FastCast: ' .. (state.fastCastRulesOnly and 'rules only' or 'all spells with compatible set'));
+        return;
+    end
+    if sub == 'cancel' then
+        if state.pendingAction and state.pendingAction.hold then state.cancelHold('manual'); end
+        return;
+    end
+    if state.command(sub, args) then return; end
+    if sub == 'prepare' then
+        state.prepareCast(table.concat(args, ' ', 3)); return;
+    end
+    if sub == 'log' then
+        local mode = (args[3] or ''):lower();
+        if mode == 'on' then state.logEnabled = true;
+        elseif mode == 'off' then state.logEnabled = false;
+        elseif mode == 'clear' then
+            pcall(function()
+                local dir = gm_profile_dir();
+                if dir then local f = io.open(dir .. 'debug.log', 'w'); if f then f:close(); end end
+            end);
+        end
+        print('[GearMaster] Debug log: ' .. (state.logEnabled and 'ON (data\\<char>\\debug.log)' or 'OFF'));
+        return;
+    end
+    if sub == 'lock' or sub == 'unlock' then
+        if not args[3] then
+            print('[GearMaster] Usage: /gm lock <slot|ears|rings|weapons|armor|ranged|all>   and   /gm unlock <...>');
+            return;
+        end
+        if state.setLock(args[3], sub == 'lock') then
+            local list = state.lockList();
+            print('[GearMaster] Locked slots: ' .. (list ~= '' and list or 'none'));
+        else
+            print('[GearMaster] Unknown slot: ' .. tostring(args[3]));
+        end
+        return;
+    end
+    if sub == 'batch' then
+        local mode = (args[3] or ''):lower();
+        if mode == 'on' then state.equipBatch = true; elseif mode == 'off' then state.equipBatch = false;
+        elseif mode == 'all' then state.equipBatch = 'all'; end
+        if mode == 'on' or mode == 'off' or mode == 'all' then save_overlay_settings(); end
+        print('[GearMaster] Set packet (0x51): ' .. (state.equipBatch == 'all' and 'ALL changes of 2+ slots (experiment)'
+            or (state.equipBatch and 'ON for Precast and changes of 9+ slots (default)' or 'OFF (single slot packets only)')));
+        return;
+    end
+    if sub == 'env' then
+        print('[GearMaster] ' .. state.envText(state.liveValues(true)):gsub('\n', '  //  '));
+        return;
+    end
+    if sub == 'locks' then
+        local list = state.lockList();
+        print('[GearMaster] Locked slots: ' .. (list ~= '' and list or 'none'));
+        return;
+    end
     if sub == 'overlay' then
         state.overlayVisible = not state.overlayVisible;
         if save_overlay_settings() then
@@ -4673,6 +8628,10 @@ ashita.events.register('command', 'gearmaster_command', function(e)
         end
         return;
     end
+    if sub ~= '' and sub ~= 'show' and sub ~= 'menu' then
+        print('[GearMaster] Unknown command "' .. sub .. '". Type /gm help for the list.');
+        return;
+    end
     if state.visible and not gm_request_editor_exit('hide') then return; end
     state.visible = not state.visible;
     update_menu_cursor(state.visible);
@@ -4686,14 +8645,20 @@ ashita.events.register('d3d_present', 'gearmaster_present', function()
         gm_missing_character_frames = gm_missing_character_frames + 1;
         -- Brief entity/party API gaps must not discard unsaved editor work.
         -- Sensitive actions are independently blocked by gm_has_live_character().
-        if gm_missing_character_frames < 120 then detected = gm_character; end
+        -- While a zone change is in progress (packet 0x0B seen, 0x0A not yet
+        -- followed by the resume time) the character is legitimately absent
+        -- for many seconds. That is not a logout: keep profile and Auto Equip.
+        local zoneGrace = state.zoning and (state.zoneResume or 0) > os.clock();
+        if gm_missing_character_frames < 120 or zoneGrace then detected = gm_character; end
     else
         gm_missing_character_frames = 0;
     end
     if detected ~= gm_character then
         -- Stop automatic actions before switching profile; never save old state
         -- into a new character's files. Re-enable Auto Equip manually.
+        state.log(('PROFILE CHANGE %s -> %s: Auto Equip switched OFF'):format(tostring(gm_character), tostring(detected)));
         state.autoEquip = false;
+        state.gearReport, state.timeoutNote, state.slotIntent, state.castSummary = nil, nil, nil, nil;
         gm_character = detected;
         state.sets, state.actions, state.defaults, state.buffRules = {}, {}, {}, {};
         state.dataLoaded, state.saveBlocked = false, false;
@@ -4712,7 +8677,19 @@ ashita.events.register('d3d_present', 'gearmaster_present', function()
         gm_library_selected, gm_library_confirm = '', '';
         state.pendingAction, state.pendingRestore, state.pendingDelete = nil, nil, nil;
         state.lastDefault, state.lastCombat, state.lastJob = nil, nil, nil;
+        state.invCache, state.invDirtyAt, state.zoning, state.zoneResume = nil, 0, false, nil;
+        state.locks, state.layerSet, state.defaultNameCache = {}, nil, nil;
+        state.sitForm, state.weather, state.liveCache, state.weatherCache = nil, nil, nil, nil;
         state.legacyImportDone = false;
+        state.modeValues, state.modeForm, state.modeConfirm, state.riForm = {}, nil, nil, nil;
+        state.forceUntil, state.forceSet, state.lastActionPacket, state.usableCache = nil, nil, nil, nil;
+        state.buffNameCache, state.curElement, state.precision, state.equipBatch = nil, nil, true, true;
+        state.autoOrder, state.encumbered, state.encumberedText, state.hpmpCache = true, nil, nil, nil;
+        state.curTargetIndex, state.curMpCost = nil, nil;
+        state.petAction, state.petForm, state.lastPetActionName, state.fitCache = nil, nil, nil, nil;
+        state.petEdit = nil;
+        state.setCheckDone, state.castLearn, state.midLead = false, {}, 0.8;
+        state.spellMidLate, state.spellInterim = { false }, '';
         state.selectedSlot, state.selectedCategory, state.selectedJob = 'Main', 'TP', 'Any';
         state.buffStateKey, state.buffDiagnostic, state.lastBuffCheck = '', 'Not checked', 0;
         state.lastDefaultEquip, state.returnStatus, state.lastAction = 0, 'No action pending', 'None';
@@ -4738,13 +8715,18 @@ ashita.events.register('d3d_present', 'gearmaster_present', function()
             if ok then state.inventoryRescanPending = false; end
         end
     end
-    if state.dataLoaded then tick_defaults(); end
+    if state.dataLoaded and detected and gm_missing_character_frames == 0 then
+        if not state.setCheckDone and not state.inventoryRescanPending then
+            state.setCheckDone = true;
+            pcall(state.reportSetCheck, false);
+        end
+        tick_defaults();
+    end
     update_menu_cursor(state.visible);
     if state.overlayVisible then
         local job = current_job();
         local combat = combat_state() or 'Unknown';
-        local tp = default_set_name(job, 'Engaged') or '(none)';
-        local shown = combat == 'Engaged' and tp or (default_set_name(job, 'Idle') or '(none)');
+        local shown = gm_missing_character_frames == 0 and state.gearLabel() or 'waiting for player';
         local o = state.overlaySettings;
         if not state.overlayEdit then
             pcall(function() imgui.SetNextWindowPos({ o.x, o.y }, ImGuiCond_Always); end);
@@ -4769,6 +8751,11 @@ ashita.events.register('d3d_present', 'gearmaster_present', function()
         if imgui.Begin('##GearMasterTextOverlay', nil, overlayFlags) then
             pcall(function() imgui.SetWindowFontScale(o.size); end);
             imgui.Text('GearMaster  [' .. job .. ']  ' .. combat .. '  |  ' .. shown);
+            local modes = state.modesText(job);
+            if modes ~= '' then imgui.Text(modes); end
+            if state.forceUntil and os.clock() < state.forceUntil then
+                imgui.Text(('Holding %s  (%.0fs)'):format(tostring(state.forceSet), state.forceUntil - os.clock()));
+            end
             if state.overlayEdit then
                 imgui.Text('Drag here to move overlay');
                 -- Ashita bindings may return either a vec2/table or two numbers.
@@ -4809,7 +8796,7 @@ ashita.events.register('d3d_present', 'gearmaster_present', function()
             draw_set_editor();
         elseif state.activePage == 'Action Manager' then
             gm_card_header('ACTION MANAGER', 'Automatic gear rules');
-            draw_action_manager();
+            state.drawActionManagerFrame(draw_action_manager);
         elseif state.activePage == 'Options' then
             gm_card_header('OPTIONS', 'Overlay settings');
             draw_overlay_options();
@@ -4828,7 +8815,7 @@ ashita.events.register('d3d_present', 'gearmaster_present', function()
             if state.equipmentIconMode == 'FFXI item icons' then
                 imgui.TextWrapped('Original FFXI item textures are loaded by item ID. Slot symbols are used as fallback.');
             else
-                imgui.TextWrapped('Custom slot icons are drawn beside each item name. Matching PNG artwork is included in assets/icons.');
+                imgui.TextWrapped('Slot symbols are drawn beside each item name.');
             end
 
         elseif state.activePage == 'Backups' then
@@ -5065,11 +9052,17 @@ ashita.events.register('d3d_present', 'gearmaster_present', function()
                             if #itemLine2 > maxChars then itemLine2 = itemLine2:sub(1, maxChars - 2) .. '..'; end
                         end
                         local active = editing and state.libraryEditSlot == slot;
-                        imgui.PushStyleColor(21, active and { 0.31, 0.23, 0.11, 1.0 } or { 0.075, 0.14, 0.23, 1.0 });
-                        imgui.PushStyleColor(5, active and { 0.94, 0.72, 0.33, 1.0 } or { 0.51, 0.40, 0.23, 1.0 });
+                        -- v1.8.0: an item saved in a slot where it cannot be worn gets a red frame.
+                        local misfit = type(entry) == 'table' and not entry.empty and type(entry.id) == 'number'
+                            and slot_index[slot] ~= nil and not state.itemFits(entry.id, slot_index[slot]);
+                        imgui.PushStyleColor(21, active and { 0.31, 0.23, 0.11, 1.0 } or misfit and { 0.30, 0.08, 0.08, 1.0 } or { 0.075, 0.14, 0.23, 1.0 });
+                        imgui.PushStyleColor(5, misfit and { 0.95, 0.30, 0.25, 1.0 } or active and { 0.94, 0.72, 0.33, 1.0 } or { 0.51, 0.40, 0.23, 1.0 });
                         if imgui.Button(('     %s\n     %s\n     %s##gm_preview_%s'):format(slot:upper(), itemLine1, itemLine2, slot), { previewWidth, 76 }) then
                             state.libraryEditSlot = slot;
                             state.librarySearch = { '' };
+                        end
+                        if misfit and imgui.IsItemHovered() then
+                            imgui.SetTooltip(('This item cannot be worn in %s - it belongs to %s.\nGearMaster skips it. Click EDIT SET, then this slot, to fix it.'):format(slot, state.fitSlotsText(entry.id)));
                         end
                         imgui.PopStyleColor(2);
                         -- Icon inside the tile, clear of the indented label.
@@ -5088,6 +9081,16 @@ ashita.events.register('d3d_present', 'gearmaster_present', function()
                     end
                 end
                 imgui.Spacing();
+                for _, row in ipairs(slot_grid) do
+                    for _, slot in ipairs(row) do
+                        local entry = shown[slot];
+                        if type(entry) == 'table' and not entry.empty and type(entry.id) == 'number'
+                            and slot_index[slot] ~= nil and not state.itemFits(entry.id, slot_index[slot]) then
+                            imgui.TextColored({ 0.95, 0.40, 0.35, 1.0 }, ('WRONG SLOT: %s is saved in %s but belongs to %s.'):format(
+                                tostring(entry.name or entry.id), slot, state.fitSlotsText(entry.id)));
+                        end
+                    end
+                end
                 imgui.Separator();
                 imgui.TextColored({ 0.96, 0.79, 0.49, 1.0 }, 'ITEM SEARCH  /  REPLACE');
                 -- v0.9.35: Grow the editor search panel into the remaining space.
@@ -5103,8 +9106,30 @@ ashita.events.register('d3d_present', 'gearmaster_present', function()
                         if imgui.Button('CLEAR SLOT##gm_editor_clear', { 130, 28 }) then
                             state.libraryDraft[slot] = nil;
                         end
+                        if imgui.IsItemHovered() then imgui.SetTooltip('Remove this slot from the set: the slot is not changed when the set is worn.'); end
+                        imgui.SameLine();
+                        if imgui.Button('TAKE OFF##gm_editor_empty', { 110, 28 }) then
+                            state.libraryDraft[slot] = { id = 65535, empty = true, name = '(take off)' };
+                            state.status = 'Draft: ' .. slot .. ' will be emptied when this set is worn. Save to persist.';
+                        end
+                        if imgui.IsItemHovered() then imgui.SetTooltip('The slot is emptied when the set is worn (e.g. Sub for two-handed weapons, Ammo).'); end
                         imgui.SameLine();
                         if imgui.Button('RESCAN##gm_editor_rescan', { 95, 28 }) then scan_inventory(); end
+                        local de = state.libraryDraft[slot];
+                        if type(de) == 'table' then
+                            imgui.Text('Swap order:');
+                            local cur = tonumber(de.priority) or 0;
+                            for _, o in ipairs({ { 'EARLY', 10 }, { 'NORMAL', 0 }, { 'LATE', -10 } }) do
+                                imgui.SameLine();
+                                local on = (o[2] > 0 and cur > 0) or (o[2] < 0 and cur < 0) or (o[2] == 0 and cur == 0);
+                                imgui.PushStyleColor(21, on and { 0.26, 0.33, 0.16, 1.0 } or { 0.075, 0.14, 0.23, 1.0 });
+                                if imgui.Button(o[1] .. '##gm_editor_order_' .. o[1], { 80, 24 }) then
+                                    de.priority = o[2] ~= 0 and o[2] or nil;
+                                end
+                                imgui.PopStyleColor(1);
+                            end
+                            if imgui.IsItemHovered() then imgui.SetTooltip('Early: put on before the other slots. Late: after them. Normal: automatic (weapons first, then HP/MP-safe).'); end
+                        end
                         imgui.PushItemWidth(-1);
                         imgui.InputText('Search inventory##gm_editor_search', state.librarySearch, 128);
                         imgui.PopItemWidth();
@@ -5191,6 +9216,7 @@ ashita.events.register('d3d_present', 'gearmaster_present', function()
             imgui.EndPopup();
         end
         imgui.Separator();
+        if state.backupNotice then imgui.TextWrapped(state.backupNotice); end
         imgui.Text(state.status);
         imgui.SameLine();
         if imgui.Button('Close') and gm_request_editor_exit('hide') then
