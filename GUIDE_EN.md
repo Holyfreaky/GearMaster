@@ -1,6 +1,6 @@
 # GearMaster – Complete Guide (English)
 
-**Version 2.0.3 · Ashita v4 · Final Fantasy XI**
+**Version 2.0.4 · Ashita v4 · Final Fantasy XI**
 By Holyfreaky · Free and open source (GPL-3.0)
 
 GearMaster builds your gear sets and swaps them automatically: idle, TP, weaponskills, spells, abilities, pets, buffs, weather, HP and much more. Everything is done with clicks in an in-game window. You never have to write a single line of Lua.
@@ -148,7 +148,7 @@ Per slot you can choose when the item is swapped:
 Normally you do not need this: GearMaster automatically puts weapons first and swaps gear that adds HP/MP before gear that removes it, so you do not lose HP or MP while swapping (see [8.12](#812-advanced)).
 
 ### Saving
-Save the set. If you try to leave with unsaved changes, GearMaster asks whether to save, discard or keep editing.
+In the Set Maker every change (**Equip selected**, **Clear slot**, **Take off**, job, category) is saved immediately – there is nothing left unsaved. If you have typed a name for a new set, the job and category you pick are for that new set only; the loaded set stays as it is. In the Saved Sets editor (chapter 7) you edit a draft instead: if you try to leave with unsaved changes, GearMaster asks whether to save, discard or keep editing.
 
 The **[-] Hide / [+] Show equipment catalog** button hides the catalog for a larger view of your set.
 
@@ -167,7 +167,7 @@ All sets are grouped by job (and **Any** for shared sets).
 - Click a set to see its 16 slots.
 - **EDIT SET** opens the set editor: click a slot, search the item list, replace or **TAKE OFF**, choose the swap order, then **SAVE CHANGES**.
 - **ITEM SEARCH / REPLACE** helps you find an item in all sets.
-- **Delete** asks for confirmation.
+- **Delete** asks for confirmation. A set that is still used (as a base of another set, by a rule, a default or a situation) cannot be deleted – GearMaster lists where it is used so you can change those first.
 
 ### Wrong slot warning
 If an item is saved in a slot where it cannot be worn, that slot has a **red frame**, a line under the slot grid says **WRONG SLOT: … belongs to …**, and the tooltip names the correct slot. GearMaster never sends such an item to the server. You also cannot save a set with a wrong slot – change or clear the slot first.
@@ -298,7 +298,7 @@ A typical SMN setup:
 Choose both and click **SAVE RANGED SETS**.
 
 **Items**
-Gear that is worn while you use an item – e.g. a Holy Water set, or gear that improves potions. Leave the name empty for all items. **ADD ITEM RULE**, **Remove**.
+Gear that is worn while you use an item – e.g. a Holy Water set, or gear that improves potions. Type the item name, or tick **All items** for a rule that covers every item. **ADD ITEM RULE**, **Remove**. **EDIT RULE** in *All my rules* fills this form with the chosen rule.
 
 ### 8.7 Buff Sets
 
@@ -320,7 +320,8 @@ Every situation is shown as a sentence, for example:
 > and HP% < 50
 > wear PDT
 
-- **MATCHES NOW** (green) – it applies right now.
+- **ACTIVE NOW** (green) – this situation is the one being worn right now.
+- **conditions met** – its conditions are true, but another situation wins or the state (Idle/Engaged …) does not fit.
 - **waiting** – the conditions are not met right now.
 - **OFF** – switched off with the check box.
 - The importance (Low/Normal/High) is shown next to it.
@@ -367,7 +368,7 @@ Notes:
 
 For *Spell midcast* you also get **Swap Midcast just before the spell finishes** with an interim set (see [8.4](#84-spells--abilities)).
 
-At the bottom the whole sentence is shown again with **Conditions right now: yes/no**. **SAVE SITUATION** / **SAVE CHANGES**, **Cancel**, **Delete** (asks "Really delete?").
+At the bottom the whole sentence is shown again with **Conditions right now: yes/no**. **SAVE SITUATION** / **SAVE CHANGES**, **Cancel**, **Delete** (asks "Really delete?"). Every condition you added needs a value – an empty one is refused (remove it with **X**). If you change job while editing, the draft is dropped so it can never overwrite a situation of the other job.
 
 #### Examples
 | Goal | WHEN | AND ALSO | THEN WEAR |
@@ -463,7 +464,7 @@ All commands start with `/gm`. They work in macros.
 | `/gm auto on` · `off` · (empty = toggle) | Auto Equip |
 | `/gm precision on` · `off` | precision mode |
 | `/gm set <set>` | wear a set now |
-| `/gm set <set> <seconds>` | wear a set and hold it (rules pause), e.g. `/gm set Movement 30` |
+| `/gm set <set> <seconds>` | wear a set and hold it (rules pause), e.g. `/gm set Movement 30`. A set whose name ends in a number (e.g. `Alpha 2`) is found by its full name first. `/gm set <set>` during a hold swaps the held set for the rest of the time. |
 | `/gm set off` | end the hold |
 | `/gm equip <slot> <item>` | wear one item now; item `remove` empties the slot |
 | `/gm naked` | take everything off (Auto Equip turns off) |

@@ -1,4 +1,4 @@
-GearMaster 2.0.3 - Third-party notices and attribution
+GearMaster 2.0.4 - Third-party notices and attribution
 =====================================================
 
 Project author: Holyfreaky

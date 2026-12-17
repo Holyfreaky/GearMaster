@@ -1,6 +1,6 @@
 # GearMaster – Guide complet (Français)
 
-**Version 2.0.3 · Ashita v4 · Final Fantasy XI**
+**Version 2.0.4 · Ashita v4 · Final Fantasy XI**
 Par Holyfreaky · Gratuit et open source (GPL-3.0)
 
 GearMaster crée tes sets d'équipement et les change automatiquement : idle, TP, weaponskills, sorts, capacités, familiers, buffs, météo, HP et bien plus. Tout se fait par clics dans une fenêtre en jeu. Tu n'as jamais besoin d'écrire une seule ligne de Lua.
@@ -150,7 +150,7 @@ Pour chaque slot, tu peux choisir quand l'objet est changé :
 Normalement, tu n'en as pas besoin : GearMaster met automatiquement les armes en premier et change l'équipement qui donne des HP/MP avant celui qui en retire, pour que tu ne perdes ni HP ni MP pendant le changement (voir [8.12](#812-advanced)).
 
 ### Enregistrer
-Enregistre le set. Si tu veux quitter avec des modifications non enregistrées, GearMaster te demande si tu veux enregistrer, abandonner ou continuer à modifier.
+Dans le Set Maker, chaque modification (**Equip selected**, **Clear slot**, **Take off**, job, catégorie) est enregistrée tout de suite – rien ne reste non enregistré. Si tu as tapé un nom pour un nouveau set, le job et la catégorie choisis valent seulement pour ce nouveau set ; le set chargé ne change pas. Dans l'éditeur de Saved Sets (chapitre 7), tu modifies un brouillon : si tu veux quitter avec des modifications non enregistrées, GearMaster te demande si tu veux enregistrer, abandonner ou continuer à modifier.
 
 Le bouton **[-] Hide / [+] Show equipment catalog** masque le catalogue pour voir ton set en plus grand.
 
@@ -169,7 +169,7 @@ Tous les sets sont regroupés par job (et **Any** pour les sets partagés).
 - Clique sur un set pour voir ses 16 slots.
 - **EDIT SET** ouvre l'éditeur de set : clique sur un slot, cherche dans la liste des objets, remplace ou utilise **TAKE OFF**, choisis l'ordre de changement, puis **SAVE CHANGES**.
 - **ITEM SEARCH / REPLACE** t'aide à trouver un objet dans tous les sets.
-- **Delete** demande une confirmation.
+- **Delete** demande une confirmation. Un set encore utilisé (comme base d'un autre set, par une règle, un set par défaut ou une situation) ne peut pas être supprimé – GearMaster indique où il est utilisé pour que tu changes cela d'abord.
 
 ### Avertissement de mauvais slot
 Si un objet est enregistré dans un slot où il ne peut pas être porté, ce slot a un **cadre rouge**, une ligne sous la grille des slots indique **WRONG SLOT: … belongs to …** et l'infobulle donne le bon slot. GearMaster n'envoie jamais un tel objet au serveur. Tu ne peux pas non plus enregistrer un set avec un mauvais slot – change ou vide d'abord le slot.
@@ -300,7 +300,7 @@ Une configuration SMN typique :
 Choisis les deux et clique sur **SAVE RANGED SETS**.
 
 **Objets**
-L'équipement porté pendant que tu utilises un objet – par exemple un set Holy Water, ou de l'équipement qui améliore les potions. Laisse le nom vide pour tous les objets. **ADD ITEM RULE**, **Remove**.
+L'équipement porté pendant que tu utilises un objet – par exemple un set Holy Water, ou de l'équipement qui améliore les potions. Tape le nom de l'objet, ou coche **All items** pour une règle qui vaut pour tous les objets. **ADD ITEM RULE**, **Remove**. **EDIT RULE** dans *All my rules* remplit ce formulaire avec la règle choisie.
 
 ### 8.7 Buff Sets
 
@@ -322,7 +322,8 @@ Chaque situation est affichée sous forme de phrase, par exemple :
 > and HP% < 50
 > wear PDT
 
-- **MATCHES NOW** (vert) – elle s'applique en ce moment.
+- **ACTIVE NOW** (vert) – c'est cette situation qui est portée en ce moment.
+- **conditions met** – ses conditions sont vraies, mais une autre situation gagne ou l'état (Idle/Engaged …) ne correspond pas.
 - **waiting** – les conditions ne sont pas remplies en ce moment.
 - **OFF** – désactivée avec la case à cocher.
 - L'importance (Low/Normal/High) est affichée à côté.
@@ -369,7 +370,7 @@ Remarques :
 
 Pour *Spell midcast*, tu as en plus **Swap Midcast just before the spell finishes** avec un set intermédiaire (voir [8.4](#84-spells--abilities)).
 
-En bas, la phrase complète est affichée à nouveau avec **Conditions right now: yes/no**. **SAVE SITUATION** / **SAVE CHANGES**, **Cancel**, **Delete** (demande « Really delete? »).
+En bas, la phrase complète est affichée à nouveau avec **Conditions right now: yes/no**. **SAVE SITUATION** / **SAVE CHANGES**, **Cancel**, **Delete** (demande « Really delete? »). Chaque condition ajoutée a besoin d'une valeur – une condition vide est refusée (retire-la avec **X**). Si tu changes de job pendant la modification, le brouillon est abandonné pour qu'il n'écrase jamais une situation de l'autre job.
 
 #### Exemples
 | Objectif | WHEN | AND ALSO | THEN WEAR |
@@ -465,7 +466,7 @@ Toutes les commandes commencent par `/gm`. Elles fonctionnent dans les macros.
 | `/gm auto on` · `off` · (vide = basculer) | Auto Equip |
 | `/gm precision on` · `off` | mode précision |
 | `/gm set <set>` | porter un set maintenant |
-| `/gm set <set> <secondes>` | porter un set et le maintenir (règles en pause), par exemple `/gm set Movement 30` |
+| `/gm set <set> <secondes>` | porter un set et le maintenir (règles en pause), par exemple `/gm set Movement 30`. Un set dont le nom finit par un nombre (p. ex. `Alpha 2`) est d'abord cherché par son nom complet. `/gm set <set>` pendant un maintien remplace le set maintenu pour le temps restant. |
 | `/gm set off` | arrêter le maintien |
 | `/gm equip <slot> <objet>` | porter un seul objet maintenant ; l'objet `remove` vide le slot |
 | `/gm naked` | tout retirer (Auto Equip se désactive) |

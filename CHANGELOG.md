@@ -1,5 +1,34 @@
 # Changelog
 
+## 2.0.4 — Fixes from a full defect review (51 findings)
+Saved data
+- Editors are tied to the job and the exact rule they opened. Changing job, restoring a backup or deleting elsewhere drops the draft or the pending "confirm delete" instead of hitting another job's rule (situations, rule library, buff rules).
+- Editing a rule under the name of another existing rule (spells, actions, buffs) is refused instead of silently replacing it.
+- Set Maker saves every change at once. A typed new set name keeps the loaded set's job and category untouched.
+- Ranged & Items: EDIT RULE fills the form with the chosen rule and job; "All items" must be ticked explicitly; the form reloads after a restore.
+- A set that is still used (base, rule, default, situation) cannot be deleted; GearMaster lists where it is used.
+- Saved Sets editor: a change of augments only now counts as unsaved; failed saves show the real reason.
+- One normalisation for load, restore and legacy import (duplicate Ability / Job Ability rules choose the same winner everywhere).
+- Backups: the oldest generation is kept as `.bak.outgoing` until a save is complete, and can be restored. Profile migration and overlay.json are replaced only when the new file is complete. overlay.json is only written for the logged-in character.
+- Profiles: rule lists must be lists; a situation condition that is unknown or has a wrong value type never matches (it used to match always, or could stop the Situations page) – only that situation is affected, the rest of the profile loads; the structure limit was raised (large profiles with hundreds of sets load). Augment data with spaces is accepted.
+Gear and actions
+- `/gm equip` and retries respect locks, sealed slots and slot fit before anything is taken off. A slot is only freed after the wanted item was checked live; RESCAN refreshes the equip lookup.
+- A running set hold is never replaced by automatic swaps (action completion, classic ranged/items). `/gm set <set>` during a hold swaps the held set for the remaining time.
+- Classic mode: a held FastCast spell is checked again with its original target, so a valid spell is no longer cancelled with "rule changed". Repeating `/gm auto on` keeps a held spell.
+- A set whose base belongs to another job is not used; rules with such a set no longer block a fitting fallback.
+- Late midcast never fires after a time-out or job change. No automatic handling during zoning or without a confirmed character (the player's action passes untouched).
+- An incomplete default set is retried when the inventory changes. "Verified" is re-checked after any save or unlock. An unreadable slot no longer counts as empty; unreadable augment data no longer counts as identical.
+- Precision mode reports honestly when no gear could be sent. Same name with a different character ID counts as a character change.
+Commands and interface
+- `/gm set Alpha 2` uses the set "Alpha 2" if it exists. A set with no available item reports the failure and starts no hold.
+- `/gm cast` refuses unknown tiers (e.g. "Cure VII") instead of casting the base spell; it reads buffs like the rest of GearMaster (Manafont/Manawell).
+- `/gm tp list` prints to chat. TP variants register correctly; a failed selection is taken back. Lockstyle checks the send result. Modes start at their first value after a job change.
+- Situations: "ACTIVE NOW" only for the situation really worn ("conditions met" otherwise); equal importance counts real conditions; an added condition without a value cannot be saved.
+- Title-bar X behaves like Close (unsaved check, cursor). The Set Maker column scrolls if the window is small. The current job's group starts open in Saved Sets. An empty catalog after login fills itself.
+- Overlapping actions (checked with a real game log): while your own spell is being cast, a second spell, ability or item pressed in between is refused by the game – GearMaster now leaves gear and the running spell alone instead of swapping to the other action's sets mid-cast and giving it the first spell's end. A spell that never starts (refused by the game, e.g. still on recast) returns to your default set after 3 s instead of 6 s. The debug log shows the game's action ID at cast start, end and interrupt.
+- Package: 38 images from older interface versions that were never loaded anymore were removed (no visual change). The `data` folder is created automatically on first save.
+- Final pre-release check: the Backups page and the legacy-import check read files at most every 2 seconds instead of every frame (no stutter with large profiles); rolled-back edits (modes, pet sets, removals, situation on/off) now say "Nothing was changed"; `/gm cast` only passes plain spell names to the game; `/gm set <set> <seconds>` reports the real hold time (max. 3600 s); the item rule text matches the "All items" box.
+
 ## 2.0.3 — Fixes from an external code review
 - Ranged & Items: saving Preshot or Midshot no longer erases the other one. The form now shows what is saved for the chosen job, both phases are saved together, and saved ranged rules can be removed.
 - Augmented items: IMPORT EQUIPPED and the Saved Sets editor now keep the augment identity of the chosen copy, so the right copy is equipped. The editor list shows the augments of each copy. Identical copies without saved augment data (older sets) are no longer treated as ambiguous.

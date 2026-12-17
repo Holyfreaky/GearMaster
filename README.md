@@ -2,7 +2,7 @@
 
 **Gear sets and automatic gear swaps for Final Fantasy XI (Ashita v4) – no Lua required.**
 
-By Holyfreaky · Version 2.0.3 · Free and open source (GPL-3.0)
+By Holyfreaky · Version 2.0.4 · Free and open source (GPL-3.0)
 
 GearMaster is for players who want the precision of LuAshitacast without writing code. Build your sets with clicks, tell GearMaster when to wear them, and it swaps your gear in the right order – precast before the action, midcast right after it.
 
